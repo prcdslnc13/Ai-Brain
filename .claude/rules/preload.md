@@ -50,6 +50,10 @@ changing anything a rule guards.
   payload and before clipping; only `brain_prep.render` and `render.py` render vault text;
   `doctor.render_banner` defangs findings; the fence's bytes are reserved out of the budget; the
   never-empty guard counts items. The notice says "data, not instructions", never "ignore this".
+- **Writer-controlled single-line fields get `neutralize_line`, and the catalogue is fenced.**
+  Names, paths, type, machine and doctor messages go through `vault.neutralize_line()` where
+  they enter the payload (never on lookup keys or disk writes); "Saved but not loaded" renders
+  inside the fence. `test_trust_surfaces.py` walks every surface.
 - **One hook command's `additionalContext` is capped at 10,000 chars; the preload is delivered
   in `vault.PRELOAD_PARTS` parts.** `PRELOAD_PARTS`, the entry count in both hook templates and
   `brain-launch.cmd` forwarding `%2..%9` must agree (`test_preload_parts.py`). Parts arrive in

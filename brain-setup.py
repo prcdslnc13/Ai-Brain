@@ -589,6 +589,24 @@ def write_agent_launcher(claude_dir: Path, vault_root: Path) -> Path:
     return launcher
 
 
+def check_install_paths(claude_dir: Path, vault_root: Path) -> None:
+    """Raise brain_settings_merge.UnsafePathError for a path a generated command embeds.
+
+    Covers the vault, venv python, hooks dir, config dir and the launcher paths
+    derived from it. Called once up front in main(), so a bad path fails before
+    anything is written, and again at the entry points that embed paths.
+    """
+    for path, label in (
+        (vault_root, "vault path"),
+        (VENV_PY, "venv python path"),
+        (HOOKS_DIR, "hooks directory"),
+        (claude_dir, "Claude config directory"),
+        (claude_dir / AGENT_LAUNCHER_NAME, "launcher path"),
+        (claude_dir / LAUNCH_CMD_NAME, "launcher path"),
+    ):
+        brain_settings_merge.validate_command_path(path, label)
+
+
 def brain_cmd_token(claude_dir: Path, vault_root: Path) -> str:
     """The invocation substituted for __BRAIN_CMD__ in the rendered templates.
 
@@ -600,6 +618,7 @@ def brain_cmd_token(claude_dir: Path, vault_root: Path) -> str:
     exactly that reason, and an invocation that bypasses it is simply not
     pre-approved and prompts like any other command.
     """
+    check_install_paths(claude_dir, vault_root)
     launcher = write_agent_launcher(claude_dir, vault_root)
     return f'"{_slashed(VENV_PY)}" "{_slashed(launcher)}"'
 
@@ -685,6 +704,7 @@ def write_windows_launch_cmd(
     """
     encoding = encoding or batch_file_encoding()
     launch_cmd = claude_dir / LAUNCH_CMD_NAME
+    check_install_paths(claude_dir, vault_root)
     body = (
         "@echo off\r\n"
         f"rem {MANAGED_MARKER}\r\n"
@@ -717,6 +737,11 @@ def merge_settings_json(claude_dir: Path, vault_root: Path, cmd: str) -> tuple[b
     in brain_settings_merge so install and uninstall share one implementation.
     """
     settings_path = claude_dir / "settings.json"
+    try:
+        check_install_paths(claude_dir, vault_root)
+    except brain_settings_merge.UnsafePathError as exc:
+        warn(str(exc))
+        return False, str(exc)
     if IS_WINDOWS:
         try:
             launch_cmd = write_windows_launch_cmd(claude_dir, vault_root)
@@ -919,6 +944,9 @@ def install_one(claude_dir: Path, vault_root: Path, with_mcp: bool) -> dict:
     info("")
     info(f"━━━ installing into {claude_dir} ━━━")
     claude_dir.mkdir(parents=True, exist_ok=True)
+    tightened = brain_settings_merge.tighten_backups(claude_dir, claude_dir / "skills" / "brain")
+    if tightened:
+        info(f"       tightened {len(tightened)} existing .brain-backup-* file(s) to owner-only (0600)")
     # Recorded first, before any wiring lands: a half-finished install still points
     # at the shared venv, and uninstall must know to look here before deleting it.
     brain_settings_merge.record_install(REPO_DIR, claude_dir)
@@ -1027,6 +1055,13 @@ def main() -> None:
 
     info("  config:   " + ", ".join(str(c) for c in claude_dirs))
     info("")
+
+    # ---- reject unsafe paths before anything is written ----
+    try:
+        for cd in claude_dirs:
+            check_install_paths(cd, vault_root)
+    except brain_settings_merge.UnsafePathError as exc:
+        die(str(exc))
 
     # ---- shared install (venv, deps, warm-up, self-test — done once regardless of #claude dirs) ----
     info("Preparing brain-mcp")

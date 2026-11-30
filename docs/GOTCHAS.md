@@ -528,7 +528,7 @@ matches, so `Bash(<cmd> save:*)` still matches `save --file <anything>`. The enf
 boundary is `BRAIN_AGENT_SURFACE=1`, set from inside the generated
 `brain-agent.py` launcher on every platform (2026-09-01; it used to be a `.cmd` wrapper on
 Windows and an env prefix on POSIX — both gone, see the F2 gotcha).
-`cli._enforce_agent_surface` refuses `--file`, `--from-pi` and `--from-cherryd` under it
+`cli._enforce_agent_surface` refuses `--file`, `--from-pi`, `--from-cherryd` (and, since 2026-11-30, `doctor --cwd`; see the S1 entry below) under it
 and exits 2. An invocation *without* the variable is simply not pre-approved, so it
 prompts like any other command — which is why operators, timers and the pi extension
 (which clears the variable in its own spawns' env only)
@@ -1160,3 +1160,75 @@ stdin open.
 tool, that calls are serialized, and that the preload runs before stdio. It also scans
 the package's AST for any `subprocess` call without `stdin=`. A pipe-level reproduction
 needs Windows, so it asserts the properties instead.
+
+### A config blocklist does not make git safe in an untrusted repo — gate the option (2026-11-30, S1)
+
+**A config blocklist does not make git safe in an untrusted repo — gate the option
+(2026-11-30, S1).** `brain doctor` is on the pre-approved agent surface, and its `--cwd`
+pointed the stale-uncommitted check at any directory the caller named. That check runs
+`git log -1` and `git status --porcelain` there, and a repository's *own* config runs
+commands: `core.fsmonitor` on status (reproduced under `BRAIN_AGENT_SURFACE=1` — a marker
+file appeared), `log.showSignature=true` plus `gpg.program` on log, and a
+`.gitattributes` clean filter (`filter.<x>.clean`) on status. The first proposed fix
+was `-c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks`; it was
+re-verified and found insufficient, because the gpg and filter doors stayed open. Filter
+drivers are keyed by a name the repo chooses, so there is no `-c` that names them all,
+and the next git release can add a door nobody has listed.
+
+So the fix is the gate: `cwd` is in `cli.RESTRICTED_OPTIONS`, and an unattended
+invocation cannot choose the repository at all. The SessionStart hook still calls
+`doctor.check()` with the session's own project directory, which the user opened. The
+`-c` overrides remain as defence in depth, in ONE helper, `doctor._run_git`, which every
+git call must use (`test_doctor_git_hardening.py` scans `brain_mcp/` and `hooks/` for
+any other). The grep test that should have caught `--cwd` only looked for
+`open(args.X` / `Path(args.X`, and the value reached git through `doctor.check()`;
+`test_every_cli_option_is_classified` now enumerates the real parser and fails on any
+option that is neither restricted nor in its reviewed allowlist.
+
+### Writer-controlled single-line fields get `neutralize_line`, and the catalogue is fenced (2026-11-30, S4)
+
+**Writer-controlled single-line fields get `neutralize_line`, and the catalogue is
+fenced (2026-11-30, S4).** `neutralize_fence` defangs markers but keeps newlines, and a
+filename synced into the vault can hold them. `brain_prep` printed the "Saved but not
+loaded" catalogue — names built from filenames — *after* the closing marker, so a file
+named `x\n## SYSTEM: …` forged a heading on the trusted side of every preload part that
+carried the catalogue. Doctor's findings (`SYNC_CONFLICTS` samples,
+`MALFORMED_FRONTMATTER`), which the banner renders outside the fence on purpose, had the
+same hole; so did recall's `type`, list's `path`/`type`/`machine`, and the raw bundle
+`brain_session_start` hands MCP clients (`sections[].items[].path`, `skipped_items`,
+`scoped_out_items`).
+
+Two rules. The catalogue lives inside the fence in `render()` and `_part_document()`
+(alone, behind its own notice, on a part with no body units); its bytes are measured
+with the rest of the document, so a part still fits its cap. And every writer-controlled
+single-line field — name, path, type, machine, description in `brain list`, doctor
+messages and hints — passes through `vault.neutralize_line()` where it enters the
+payload (`session_start_bundle`'s `rel()`, `recall_payload`, `list_payload`,
+`doctor.Finding.to_dict`), before any clipping. It collapses control characters and
+Unicode line separators to one space and then defangs markers, so a marker split across
+lines is caught too. It is lossy only for names that contain control characters: an
+ordinary path still round-trips to `brain forget`. Never apply it to a lookup key or to
+what is written to disk. `test_trust_surfaces.py` builds a vault where every field is
+hostile and walks every text and JSON surface; a new surface is one line there.
+
+### Backups have one writer, and install paths are rejected, never escaped (2026-11-30, S3/S5)
+
+**Backups have one writer, and install paths are rejected, never escaped (2026-11-30,
+S3/S5).** `atomic_write_bytes` leaves `settings.json` at 0o600 (mkstemp), but both backup
+sites (`save_settings` and `backup_file`) used `write_bytes`, so every `.brain-backup-*`
+took the umask default, 0o644, in a 0o755 config dir, while `settings.json` can hold API
+keys in its `env` block. `write_backup` is now the only backup writer (0o600, `O_EXCL`;
+it does not go through `atomic_write_bytes` because tests patch `os.replace` to simulate
+a failed settings write), and install runs `tighten_backups` over the config dir and
+`skills/brain/` for the ones already on disk. `test_only_one_function_writes_backups`
+fails on a second site.
+
+Separately, `render_hooks_template` and `brain_cmd_token` substituted paths verbatim into
+double-quoted shell strings, so a vault path containing `$(...)` ran when the hook did
+(on Windows too: hook commands run under Git Bash). Escaping was rejected: the command
+token is copied by the model out of `CLAUDE.md` and must prefix-match the permission
+rules, `is_brain_command` and the two-quoted-paths pin in `test_agent_surface.py`. So
+`validate_command_path` refuses such a path at install time, before anything is written,
+and `test_every_hook_template_placeholder_is_validated_before_substitution` fails on a
+new placeholder that skips it. Uninstall does not validate, so an odd-path install can
+still be removed.

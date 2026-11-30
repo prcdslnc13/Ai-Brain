@@ -41,11 +41,15 @@ class Finding:
     hint: str = ""
 
     def to_dict(self) -> dict:
+        # The one exit from check(): every consumer (the SessionStart banner, which
+        # renders OUTSIDE the fence; `doctor --json`; MCP brain_doctor) reads these
+        # dicts. Messages interpolate vault filenames, which anything that syncs into
+        # the vault chooses, so they are sanitised as single-line text here.
         return {
             "severity": self.severity,
             "code": self.code,
-            "message": self.message,
-            "hint": self.hint,
+            "message": vault.neutralize_line(self.message),
+            "hint": vault.neutralize_line(self.hint),
         }
 
 
@@ -578,6 +582,33 @@ def _check_promise_gap(brain: Path) -> list[Finding]:
     )]
 
 
+# Overrides passed on every git invocation doctor makes. HARDENING ONLY: a repo's
+# own .git/config and .gitattributes can still make git run commands that no `-c`
+# can switch off -- a clean/smudge filter (`filter.<x>.clean`) runs on `git status`,
+# for one -- so this list is not a sandbox and cannot be made into one. What keeps
+# an unattended caller from choosing the repo is the gate in cli.RESTRICTED_OPTIONS
+# (`--cwd` is refused on the agent surface); the only repo doctor runs git in there
+# is the session's own project directory, which the user already trusts.
+_GIT_HARDENING = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "log.showSignature=false",
+    "--no-optional-locks",
+)
+
+
+def _run_git(repo: Path, *args: str, timeout: float = 3) -> subprocess.CompletedProcess:
+    """The one way doctor (or anything else in brain_mcp/hooks) runs git.
+
+    A test fails on any other `git` subprocess call, so the hardening above cannot
+    land at one call site and be missed at the next.
+    """
+    return subprocess.run(
+        ["git", *_GIT_HARDENING, "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+    )
+
+
 def _check_stale_uncommitted(
     brain: Path,
     project: str | None,
@@ -613,10 +644,7 @@ def _check_stale_uncommitted(
 
     commit_age_hours: float | None = None
     try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd_path), "log", "-1", "--format=%ct"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
-        )
+        result = _run_git(cwd_path, "log", "-1", "--format=%ct")
         if result.returncode == 0 and result.stdout.strip():
             try:
                 ts = int(result.stdout.strip().splitlines()[0])
@@ -629,10 +657,7 @@ def _check_stale_uncommitted(
 
     uncommitted_age_hours: float | None = None
     try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd_path), "status", "--porcelain"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
-        )
+        result = _run_git(cwd_path, "status", "--porcelain")
         if result.returncode == 0 and result.stdout.strip():
             newest = 0.0
             for line in result.stdout.splitlines():
@@ -1384,9 +1409,9 @@ def render_banner(findings: list[dict], min_severity: str = "warn") -> str:
     for f in visible:
         label = str(f.get("severity", "ok")).upper()
         code = f.get("code", "UNKNOWN")
-        line = f"- **[{label}]** `{code}` — {vault.neutralize_fence(str(f.get('message', '')))}"
+        line = f"- **[{label}]** `{vault.neutralize_line(str(code))}` — {vault.neutralize_line(str(f.get('message', '')))}"
         if f.get("hint"):
-            line += f"  \n  *{vault.neutralize_fence(str(f['hint']))}*"
+            line += f"  \n  *{vault.neutralize_line(str(f['hint']))}*"
         lines.append(line)
     lines.append("")
     return "\n".join(lines)

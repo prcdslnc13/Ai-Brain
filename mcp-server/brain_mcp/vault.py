@@ -1438,6 +1438,29 @@ def neutralize_fence(text: str) -> str:
     return _FENCE_FORGERY_RE.sub(_FENCE_DEFANGED, text)
 
 
+# C0 and C1 controls, DEL, and the two Unicode line/paragraph separators. Any of
+# them in a filename or frontmatter field can start a new line (or move the cursor)
+# wherever that field is printed.
+_LINE_BREAKING_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def neutralize_line(text) -> str:
+    """Defang a writer-controlled *single-line* field: a name, path, type or machine.
+
+    `neutralize_fence` alone leaves newlines, and a filename synced into the vault
+    can hold them, so a name printed as `- user/<name>` could start its own heading
+    or instruction line -- on ground outside the fence, in the catalogue and in
+    doctor's findings (2026-11-30, S4). Runs of control characters become one space
+    FIRST, so a marker split across lines is rejoined and then caught by the fence
+    pattern. Display/payload text only: never apply it to a path used for a lookup
+    or a write. A name with no control characters comes back unchanged, so a path a
+    caller passes back to `brain forget` still works for every ordinary filename.
+    """
+    if text is None:
+        return text
+    return neutralize_fence(_LINE_BREAKING_RE.sub(" ", str(text)))
+
+
 def fence(block: str) -> str:
     """Wrap rendered vault content in the trust fence, with forgeries defanged.
 
@@ -1500,10 +1523,12 @@ def collect_preload_candidates(project: str | None = None) -> dict:
     scoped_out: list[dict] = []
 
     def rel(file: Path) -> str:
+        # Display text for the payload (headings, catalogue, MCP clients), never a
+        # lookup key, so it is sanitised here where it enters the bundle.
         try:
-            return str(file.relative_to(root.parent))
+            return neutralize_line(str(file.relative_to(root.parent)))
         except ValueError:
-            return str(file)
+            return neutralize_line(str(file))
 
     def read(file: Path) -> str | None:
         try:
@@ -1550,9 +1575,12 @@ def collect_preload_candidates(project: str | None = None) -> dict:
                 if off_machine or off_project:
                     scoped_out.append({
                         "label": label, "path": rel(f), "kind": kind,
-                        "name": memory_display_name(rel(f)),
-                        "machines": machine_scope(fm) if off_machine else [],
-                        "projects": project_scope(fm) if off_project else [],
+                        "name": neutralize_line(memory_display_name(rel(f))),
+                        # Frontmatter values: writer-controlled, sanitised on entry.
+                        "machines": ([neutralize_line(m) for m in machine_scope(fm)]
+                                     if off_machine else []),
+                        "projects": ([neutralize_line(x) for x in project_scope(fm)]
+                                     if off_project else []),
                     })
                     continue
             # Elastic sections only — these are the behavioural rules, the ones that
@@ -1709,7 +1737,7 @@ def assemble_bundle(candidates: dict, budget_kb: float | None = None,
             skipped_counts[item["label"]] = skipped_counts.get(item["label"], 0) + 1
             skipped_items.append({
                 "label": item["label"], "path": item["path"], "kind": item["kind"],
-                "name": memory_display_name(item["path"]),
+                "name": neutralize_line(memory_display_name(item["path"])),
             })
             continue
         place(item)
@@ -1733,8 +1761,8 @@ def assemble_bundle(candidates: dict, budget_kb: float | None = None,
     # say which machine the scope was judged against — a wrong `machine_name()` would
     # otherwise hide this machine's own memories with nothing to show for it.
     bundle["scoped_out_items"] = list(candidates.get("scoped_out") or [])
-    bundle["machine"] = machine_name()
-    bundle["project"] = candidates.get("project")
+    bundle["machine"] = neutralize_line(machine_name())
+    bundle["project"] = neutralize_line(candidates.get("project"))
     # Which delivered items are one-line summaries, so a renderer can explain once
     # that the full memory is a recall away instead of marking every line.
     bundle["summary_paths"] = [
@@ -2196,18 +2224,30 @@ def forget_memory_archived(rel_or_abs_path: str) -> tuple[Path, Path]:
                 break
     if not p.exists():
         raise FileNotFoundError(f"memory not found: {rel_or_abs_path}")
-    # `_comparable` on BOTH sides for the same reason as project_dir: Path.resolve()
-    # is not prefix-stable on Windows, so an unnormalized comparison here refuses a
-    # perfectly legitimate delete whenever the OS hands back the `\\?\` form. This
-    # guard fails safe, so it would have shown up as a mysterious intermittent
-    # "refusing to delete outside the Brain dir" rather than as a hole.
-    resolved = _comparable(p.resolve())
+    # A symlink is refused outright, wherever it points. The guard used to validate
+    # `p.resolve()` and then unlink the *unresolved* `p`, so a symlink outside Brain/
+    # aimed at a real memory passed every check, reported "forgot", archived a copy --
+    # and deleted only the link, leaving the memory in place (2026-11-30, S2). Nothing
+    # the vault writes is a symlink, so there is no legitimate forget to lose.
+    if p.is_symlink():
+        raise PermissionError(f"refusing to forget a symlink: {p}")
+    # Resolve the PARENT, not the file: with the file itself known not to be a link,
+    # `real_parent / name` is the one real file this call can touch, and every later
+    # step (validation, archive, unlink, index delete) acts on that same file.
+    # `_comparable` on BOTH sides, with the root resolved too, for the same reason as
+    # project_dir: Path.resolve() is not prefix-stable on Windows, and a vault reached
+    # through a symlinked parent (macOS /tmp -> /private/tmp) never matches an
+    # unresolved root. This guard fails safe, so a mismatch shows up as a mysterious
+    # intermittent "refusing to delete outside the Brain dir", not as a hole.
+    root_real = root.resolve()
+    real_file = p.parent.resolve() / p.name
+    resolved = _comparable(real_file)
     # The old guard was `root not in parents and resolved != root`, which *permitted*
     # the Brain directory itself — the one path that should be refused hardest — and
     # then fell through to unlink() on a directory.
-    if _comparable(root) not in resolved.parents:
+    if _comparable(root_real) not in resolved.parents:
         raise PermissionError(f"refusing to delete outside the Brain dir: {p}")
-    if resolved.is_dir():
+    if real_file.is_dir():
         raise IsADirectoryError(f"refusing to delete a directory: {p}")
     # Inside Brain/ is necessary, not sufficient. `forget` sits on the pre-approved
     # agent surface, and "anything under Brain/" included `_index.md`, `activity.md`
@@ -2217,18 +2257,21 @@ def forget_memory_archived(rel_or_abs_path: str) -> tuple[Path, Path]:
     # `_comparable` case-folds, and the predicate matches names exactly (`README.md`
     # is excluded, `readme.md` is not), so take the tail of the *unfolded* resolved
     # path — the same number of components — rather than the folded one.
-    depth = len(resolved.relative_to(_comparable(root)).parts)
-    rel = Path(*p.resolve().parts[-depth:])
+    depth = len(resolved.relative_to(_comparable(root_real)).parts)
+    rel = Path(*real_file.parts[-depth:])
     if rel.suffix.lower() != ".md" or not is_memory_path(root / rel, root):
         raise PermissionError(
             f"refusing to delete {p}: not a memory or session checkpoint "
             f"(only .md files under Brain/ that `brain list` would show can be forgotten)"
         )
+    # `root / rel` is the same file as `real_file` (rel came from a fully resolved
+    # path, so it holds no links), spelled the way the index keys and the versions
+    # directory expect: relative to vault_root() as configured.
     target = root / rel
     # Read like save_memory reads what it replaces, so _atomic_write reproduces the
     # same file; errors="replace" so one undecodable note can still be forgotten.
     previous = target.read_text(encoding="utf-8", errors="replace")
     version = _archive_previous_version(target, previous, root)
-    p.unlink()
-    _try_embed_delete(p)
-    return p, version
+    target.unlink()
+    _try_embed_delete(target)
+    return target, version

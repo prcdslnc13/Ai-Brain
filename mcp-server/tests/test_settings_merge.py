@@ -297,12 +297,12 @@ def test_placeholders_are_substituted_on_the_parsed_structure():
         POSIX_TEMPLATE.read_text(encoding="utf-8"),
         brain_python=r"D:\new\tab\python.exe",
         brain_hooks=r"D:\Users\x\hooks",
-        brain_vault=r'D:\v"q\Ai-Brain',
+        brain_vault=r"D:\v'q\Ai-Brain",
     )
     command = block["Stop"][0]["hooks"][0]["command"]
     assert r"D:\new\tab\python.exe" in command
     assert r"D:\Users\x\hooks" in command
-    assert r'D:\v"q\Ai-Brain' in command
+    assert r"D:\v'q\Ai-Brain" in command
     assert "\n" not in command and "\t" not in command
     # The Windows launcher path is still forward-slashed (Git Bash eats backslashes).
     win = sm.render_hooks_template(
