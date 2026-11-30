@@ -71,15 +71,19 @@ def _scope_note(bundle: dict) -> str:
         return ""
     return _SCOPE_NOTE.format(
         n=len(items),
-        machine=vault.neutralize_fence(str(bundle.get("machine") or "unknown")),
-        project=vault.neutralize_fence(str(bundle.get("project") or "none")),
+        machine=vault.neutralize_line(str(bundle.get("machine") or "unknown")),
+        project=vault.neutralize_line(str(bundle.get("project") or "none")),
     )
 
 
 def _catalogue_lines(bundle: dict) -> list[str]:
     """One `- type/name` line per memory the bundle's byte budget skipped."""
     items = bundle.get("skipped_items") or []
-    return [f"- {vault.neutralize_fence(i['name'])}" for i in items]
+    return [f"- {vault.neutralize_line(i['name'])}" for i in items]
+
+
+def _entry(path: str) -> str:
+    return f"- {vault.neutralize_line(vault.memory_display_name(path))}"
 
 
 def _catalogue_block(entries: list[str]) -> str:
@@ -115,7 +119,9 @@ def render(bundle: dict) -> str:
     # Everything above this point is ours; everything below is vault content, so it
     # goes inside the trust fence (ROADMAP 3F). `vault.fence` defangs forged markers
     # across the whole block — section labels and paths included, since a label
-    # carries a project name and a path a filename, both writer-controlled.
+    # carries a project name and a path a filename, both writer-controlled. The
+    # "Saved but not loaded" catalogue goes inside too: its entries are names built
+    # from filenames, and it used to follow the closing marker (2026-11-30, S4).
     body: list[str] = []
     for section in bundle.get("sections", []):
         body.append(f"## {section['label']}")
@@ -123,14 +129,14 @@ def render(bundle: dict) -> str:
             body.append(f"### {item['path']}")
             body.append(item["content"].strip())
             body.append("")
+    catalogue = _catalogue_block(_catalogue_lines(bundle))
+    if catalogue:
+        body.append(catalogue)
     if body:
         lines.append(bundle.get("trust_notice") or vault.TRUST_NOTICE)
         lines.append("")
         lines.append(vault.fence("\n".join(body)))
         lines.append("")
-    catalogue = _catalogue_block(_catalogue_lines(bundle))
-    if catalogue:
-        lines.append(catalogue)
     return "\n".join(lines)
 
 
@@ -183,21 +189,23 @@ def _part_document(bundle: dict, index: int, total: int, body_units: list[tuple[
     if summary_paths and any(path in summary_paths for _, path, _ in body_units):
         lines.append(_SUMMARY_NOTE_FULL if first else _SUMMARY_NOTE_SHORT)
         lines.append("")
-    if body_units:
+    body: list[str] = []
+    current = None
+    for label, _, text in body_units:
+        if label != current:
+            body.append(f"## {label}")
+            current = label
+        body.append(text)
+    # The catalogue is names built from filenames, so it is fenced with the body (or
+    # alone, on a last part that holds only the catalogue) — never after the marker.
+    if catalogue:
+        body.append(catalogue)
+    if body:
         lines.append((bundle.get("trust_notice") or vault.TRUST_NOTICE) if first
                      else vault.TRUST_NOTICE_SHORT)
         lines.append("")
-        body: list[str] = []
-        current = None
-        for label, _, text in body_units:
-            if label != current:
-                body.append(f"## {label}")
-                current = label
-            body.append(text)
         lines.append(vault.fence("\n".join(body)))
         lines.append("")
-    if catalogue:
-        lines.append(catalogue)
     return "\n".join(lines)
 
 
@@ -281,10 +289,7 @@ def render_parts(bundle: dict, parts: int | None = None, cap_chars: int | None =
     # is the list itself shortened, with a "... and N more" tail.
     if not filled:
         filled.append([])
-    entries = [
-        f"- {vault.neutralize_fence(vault.memory_display_name(path))}"
-        for _, path, _ in remaining
-    ] + budget_catalogue
+    entries = [_entry(path) for _, path, _ in remaining] + budget_catalogue
     shown = len(entries)
 
     def catalogue_text() -> str:
@@ -303,7 +308,7 @@ def render_parts(bundle: dict, parts: int | None = None, cap_chars: int | None =
         can_evict = len(filled[-1]) > 1 or (len(filled[-1]) == 1 and last > 1)
         if can_evict:
             _, path, _ = filled[-1].pop()
-            entries.insert(0, f"- {vault.neutralize_fence(vault.memory_display_name(path))}")
+            entries.insert(0, _entry(path))
             shown += 1
             if not filled[-1]:
                 filled.pop()

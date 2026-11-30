@@ -9,8 +9,9 @@ and two processes that both observed "stale" could both unlink and both create
 (check-then-act). `acquire` also returned True on any non-EEXIST OSError, which
 turned a read-only `.index/` into two unsynchronised writers.
 
-Every rule here is exercised in-process against the throwaway vault; the only
-subprocess is the one that supplies a pid known to be dead.
+Every rule here is exercised in-process against the throwaway vault, apart from
+the subprocess that supplies a pid known to be dead and the F42-70 repro, whose
+child leaks the lock by exiting with a daemon thread still holding it.
 """
 
 from __future__ import annotations
@@ -91,22 +92,162 @@ def test_an_old_lock_with_a_dead_owner_is_taken_over(vault_dir: Path, dead_pid: 
     assert not list(lock.parent.glob("reindex.lock.stale-*")), "tombstone left behind"
 
 
-def test_a_fresh_lock_with_a_dead_owner_is_still_held(vault_dir: Path, dead_pid: int) -> None:
-    """Age gates the pid check. A just-written lock whose owner is dead is the
-    window between a crash and the stale threshold, and also the window between
-    O_EXCL create and pid write — neither may be taken over on sight."""
-    lock = _plant(vault_dir, str(dead_pid), age_s=10)
+def test_a_fresh_lock_with_a_dead_owner_is_stale_past_the_grace(
+    vault_dir: Path, dead_pid: int
+) -> None:
+    """Flipped deliberately (F42-70). This used to assert "held": age gated the pid
+    check, so a lock whose owner had died — an MCP server exiting mid-warmup kills
+    its daemon thread before the release in `finally` — blocked every reindex for
+    REINDEX_LOCK_STALE_S (30 min). Only the create-to-pid-write window needs
+    protecting from a dead-looking pid, and REINDEX_LOCK_GRACE_S covers that; past
+    it, a dead owner is stale at once and the lock is taken over."""
+    lock = _plant(vault_dir, str(dead_pid), age_s=embed.REINDEX_LOCK_GRACE_S + 5)
+    assert embed._lock_state(lock) == "stale"
+    assert embed.reindex_lock_held() is False
+    assert embed.acquire_reindex_lock() is True
+    assert lock.read_text(encoding="ascii").strip() == str(os.getpid())
+
+
+def test_a_dead_owner_inside_the_grace_is_still_held(vault_dir: Path, dead_pid: int) -> None:
+    """The O_EXCL-to-pid-write window: an empty or half-written pid can parse as
+    some other, dead pid. Inside the grace nothing is taken over on sight."""
+    for content in (str(dead_pid), "", str(dead_pid)[:1]):
+        lock = _plant(vault_dir, content, age_s=0)
+        assert embed._lock_state(lock) == "held", f"content={content!r}"
+        assert embed.acquire_reindex_lock() is False
+        assert lock.read_text(encoding="ascii") == content, "the fresh lock was replaced"
+        lock.unlink()
+
+
+@pytest.mark.parametrize("age_s", [
+    embed.REINDEX_LOCK_GRACE_S + 1,
+    embed.REINDEX_LOCK_STALE_S - 60,
+    embed.REINDEX_LOCK_STALE_S + 60,
+    embed.REINDEX_LOCK_ABANDON_S - 60,
+])
+def test_a_live_owner_is_held_at_every_age_below_abandon(vault_dir: Path, age_s: float) -> None:
+    """The F14/F15 guard. Shortening the dead-owner window must not shorten the
+    live-owner one: a long rebuild whose heartbeat lags is still running, and
+    retiring its lock starts a second pass that the first one's release then
+    unlocks."""
+    lock = _plant(vault_dir, str(os.getpid()), age_s=age_s)
     assert embed._lock_state(lock) == "held"
     assert embed.acquire_reindex_lock() is False
+    assert lock.read_text(encoding="ascii") == str(os.getpid())
 
 
-def test_an_old_lock_with_an_unreadable_pid_falls_back_to_the_age_test(vault_dir: Path) -> None:
+def test_an_unreadable_pid_follows_the_age_rule(vault_dir: Path) -> None:
+    """When the pid cannot say (pidless, garbage, negative), age decides as before:
+    held below REINDEX_LOCK_STALE_S, stale above it."""
     for content in ("", "not-a-pid", "-1"):
         lock = _plant(vault_dir, content, age_s=OLD)
         assert embed._lock_state(lock) == "stale", f"content={content!r}"
         lock.unlink()
-    lock = _plant(vault_dir, "not-a-pid", age_s=10)
+        lock = _plant(vault_dir, content, age_s=embed.REINDEX_LOCK_GRACE_S + 10)
+        assert embed._lock_state(lock) == "held", f"content={content!r}"
+        lock = _plant(vault_dir, content, age_s=embed.REINDEX_LOCK_STALE_S - 60)
+        assert embed._lock_state(lock) == "held", f"content={content!r}"
+        lock.unlink()
+
+
+def test_when_the_os_cannot_say_the_age_rule_decides(
+    vault_dir: Path, monkeypatch: pytest.MonkeyPatch, dead_pid: int
+) -> None:
+    monkeypatch.setattr(embed, "_pid_alive", lambda pid: None)
+    lock = _plant(vault_dir, str(dead_pid), age_s=embed.REINDEX_LOCK_GRACE_S + 10)
     assert embed._lock_state(lock) == "held"
+    lock = _plant(vault_dir, str(dead_pid), age_s=OLD)
+    assert embed._lock_state(lock) == "stale"
+
+
+_CHILD_TAKES_LOCK_AND_EXITS = r"""
+import os, sys, threading, time
+from brain_mcp import embed
+
+owned = threading.Event()
+
+def warmup():
+    # Shaped like server._background_embed_warmup: a daemon thread takes the
+    # lock and is still inside its "sync" when the interpreter exits, so the
+    # release in `finally` never runs.
+    if not embed.acquire_reindex_lock():
+        sys.exit(3)
+    try:
+        owned.set()
+        time.sleep(60)
+    finally:
+        embed.release_reindex_lock()
+
+threading.Thread(target=warmup, daemon=True).start()
+if not owned.wait(10):
+    sys.exit(4)
+os._exit(0)
+"""
+
+
+def test_a_lock_leaked_by_an_exited_process_is_free_after_the_grace(vault_dir: Path) -> None:
+    """The F42-70 repro: a child takes the lock in a daemon thread and exits
+    mid-pass. The parent must be able to reindex once the grace has passed, not
+    REINDEX_LOCK_STALE_S later."""
+    import subprocess
+    import sys
+
+    src = Path(embed.__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _CHILD_TAKES_LOCK_AND_EXITS],
+        env=env, stdin=subprocess.DEVNULL,
+    )
+    assert proc.wait(timeout=60) == 0  # reaped: its pid is now genuinely dead
+    lock = _lock(vault_dir)
+    assert lock.exists(), "the child did not leak its lock; the repro is not exercising anything"
+    assert lock.read_text(encoding="ascii").strip() == str(proc.pid)
+
+    # Age the lock past the grace instead of sleeping through it.
+    then = time.time() - (embed.REINDEX_LOCK_GRACE_S + 1)
+    os.utime(lock, (then, then))
+    assert embed.reindex_lock_held() is False
+    assert embed.acquire_reindex_lock() is True
+    embed.release_reindex_lock()
+
+
+_CHILD_MCP_WARMUP_THEN_EXIT = r"""
+import sys, threading, time
+from brain_mcp import embed, server
+
+started = threading.Event()
+
+def slow_sync(budget_seconds=None):
+    started.set()
+    time.sleep(60)
+    return 0
+
+embed.EmbedIndex.sync = slow_sync
+threading.Thread(target=server._background_embed_warmup, daemon=True).start()
+if not started.wait(10):
+    sys.exit(4)
+sys.exit(0)  # a normal interpreter exit, as when the MCP client closes stdin
+"""
+
+
+def test_mcp_warmup_releases_its_lock_on_a_normal_exit_mid_sync(vault_dir: Path) -> None:
+    """server.py registers the release with atexit while the warmup holds the
+    lock: a normal exit kills the daemon thread before its `finally`, and the lock
+    must not survive the process even for the grace period."""
+    import subprocess
+    import sys
+
+    src = Path(embed.__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src) + os.pathsep + env.get("PYTHONPATH", "")
+    env["BRAIN_EMBED"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", _CHILD_MCP_WARMUP_THEN_EXIT],
+        env=env, stdin=subprocess.DEVNULL, timeout=60,
+    )
+    assert proc.returncode == 0
+    assert not _lock(vault_dir).exists(), "the MCP warmup's lock outlived its process"
 
 
 def test_an_ancient_lock_is_abandoned_even_if_its_pid_is_alive(vault_dir: Path) -> None:

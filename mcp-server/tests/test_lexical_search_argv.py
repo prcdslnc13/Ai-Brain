@@ -30,7 +30,6 @@ HOSTILE_QUERIES = [
     "--",                      # the option terminator itself
     "foo(",                    # invalid regex; rg exits 2
     "a.b*c[",                  # regex metacharacters that should match literally
-    "",                        # empty pattern must not swallow the root as the pattern
 ]
 
 
@@ -75,6 +74,54 @@ def test_query_is_passed_as_a_fixed_string_pattern_after_dash_e(
     # Case-insensitive, per-file counts — the ranking signal the merge relies on.
     assert "-i" in argv[:e_at]
     assert "-c" in argv[:e_at]
+
+
+def test_an_empty_pattern_is_still_the_operand_of_dash_e(vault_dir: Path) -> None:
+    """The argv shape holds for "" too, so the root is never swallowed as the pattern.
+
+    `_ripgrep_search` no longer runs rg for an empty query (next test); the argv
+    builder is pinned directly so the guarantee does not depend on that shortcut.
+    """
+    argv = vault._ripgrep_argv("/fake/bin/rg", "", vault_dir)
+    e_at = argv.index("-e")
+    assert argv[e_at + 1] == ""
+    assert argv[e_at + 2:] == ["--", str(vault_dir)]
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t\n"])
+@pytest.mark.parametrize("have_rg", [True, False])
+def test_an_empty_query_matches_nothing_and_runs_nothing(
+    vault_dir: Path, monkeypatch: pytest.MonkeyPatch, query: str, have_rg: bool
+) -> None:
+    """An empty literal "matches" every line: rg -F -e "" counted the whole vault,
+    and the fallback's `.count("")` is len+1 for every file (F42-79)."""
+    memory(vault_dir / "user" / "x.md", "x", "user", "some body")
+    captured: list[list[str]] = []
+    if have_rg:
+        _fake_rg(monkeypatch, captured)
+    else:
+        monkeypatch.setattr(vault.shutil, "which", lambda name: None)
+    assert vault._ripgrep_search(query, vault_dir) == {}
+    assert captured == []
+
+
+def test_ripgrep_runs_under_a_timeout_and_a_timeout_falls_back_to_the_scan(
+    vault_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung rg must not hang the recall: `timeout=` is passed, and TimeoutExpired
+    degrades to the in-process scan a machine without rg uses (F42-79)."""
+    hit = memory(vault_dir / "user" / "hit.md", "hit", "user", "zanzibar twice zanzibar")
+    seen: list[dict] = []
+    monkeypatch.setattr(vault.shutil, "which", lambda name: "/fake/bin/rg")
+
+    def run(argv, **kwargs):
+        seen.append(kwargs)
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(vault.subprocess, "run", run)
+    expected = hit.read_text(encoding="utf-8").count("zanzibar")
+    assert vault._ripgrep_search("zanzibar", vault_dir) == {hit: expected}
+    assert seen and seen[0].get("timeout") == vault.RIPGREP_TIMEOUT_S
 
 
 def test_options_all_precede_the_pattern_operand(

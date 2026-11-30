@@ -108,16 +108,20 @@ def recall_payload(
         # The path (a filename anything that syncs into the vault chooses) and the
         # name and machine (frontmatter) are writer-controlled like the body, so
         # they are defanged here too, where they enter the payload JSON consumers see.
-        rel = vault.neutralize_fence(str(m.path.relative_to(vault.vault_root().parent)))
+        # neutralize_line, not just neutralize_fence: these are single-line fields,
+        # and a newline in a synced filename would start its own line wherever a
+        # client prints one. Unchanged for any name without control characters, so
+        # the path still round-trips to `brain forget`.
+        rel = vault.neutralize_line(str(m.path.relative_to(vault.vault_root().parent)))
         if consumed + len(body) > total_budget and results:
             overflow_paths.append(rel)
             continue
         consumed += len(body)
         results.append({
             "path": rel,
-            "name": vault.neutralize_fence(m.name),
-            "type": m.type,
-            "machine": vault.neutralize_fence(m.machine) if m.machine else m.machine,
+            "name": vault.neutralize_line(m.name),
+            "type": vault.neutralize_line(m.type),
+            "machine": vault.neutralize_line(m.machine) if m.machine else m.machine,
             "body": body,
             "body_truncated": clipped,
         })
@@ -266,8 +270,12 @@ def list_payload(
     for m in _round_robin_by_type(memories):
         if len(entries) >= item_cap:
             break
-        desc, _ = _clip(vault.neutralize_fence(m.description), desc_cap)
-        rel = str(m.path.relative_to(root_parent))
+        # A description renders as the tail of one `- path — desc` line, so it is a
+        # single-line field too; sanitised before clipping, like every other entry.
+        desc, _ = _clip(vault.neutralize_line(m.description), desc_cap)
+        # Single-line, writer-controlled fields (filename, frontmatter type and
+        # machine): sanitised here, where they enter the payload JSON consumers see.
+        rel = vault.neutralize_line(str(m.path.relative_to(root_parent)))
         # Char budget is the backstop for a corpus of few but enormous descriptions;
         # `and entries` keeps a pathological first item from yielding an empty list.
         if consumed + len(rel) + len(desc) > total_budget and entries:
@@ -275,8 +283,8 @@ def list_payload(
         consumed += len(rel) + len(desc)
         entries.append({
             "path": rel,
-            "type": m.type,
-            "machine": m.machine,
+            "type": vault.neutralize_line(m.type),
+            "machine": vault.neutralize_line(m.machine) if m.machine else m.machine,
             "description": desc,
         })
 

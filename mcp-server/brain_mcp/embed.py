@@ -277,10 +277,15 @@ def _connect_ro(timeout: float = SQLITE_READ_TIMEOUT_S) -> sqlite3.Connection:
 
 _SYNC_LOCK = threading.Lock()
 # Cache the normalized vector matrix so repeat queries don't re-read every BLOB.
-# Signature = (project_filter, row count, max mtime, vector epoch) — cheap sqlite
-# queries. The epoch covers writes that change vectors without changing the row set;
-# see _bump_vector_epoch().
+# Signature = (index path, project_filter, row count, max mtime, vector epoch) —
+# cheap sqlite queries. The epoch covers writes that change vectors without changing
+# the row set; see _bump_vector_epoch(). The index path keeps two vaults used in one
+# process (BRAIN_VAULT changed in-process, tests) from sharing an entry.
+# `_MATRIX_LOCK` guards reads and writes so a (paths, mat) pair is always taken and
+# stored together. Today the MCP `_TOOL_LOCK` already serialises every caller; the
+# lock is there so a second thread calling query() cannot see a torn pair.
 _MATRIX_CACHE: dict = {"key": None, "paths": None, "mat": None}
+_MATRIX_LOCK = threading.Lock()
 
 
 # What actually gets embedded. Embedding cost scales with token count up to the
@@ -677,7 +682,7 @@ def _indexable(root: Path) -> dict[str, float]:
             mtime = p.stat().st_mtime
         except OSError:
             continue
-        if cutoff is not None and mtime < cutoff and vault.is_session_path(p):
+        if cutoff is not None and mtime < cutoff and vault.is_session_path(p, root):
             continue
         out[_index_key(p, root)] = mtime
     return out
@@ -710,6 +715,14 @@ REINDEX_LOCK_STALE_S = 1800
 # been reused by some unrelated long-lived process, which is the case this exists
 # to bound.
 REINDEX_LOCK_ABANDON_S = 24 * 3600
+
+# Below this age a lock is held whatever its contents say. It covers the instant
+# between acquire's O_EXCL create and its pid write (empty or partially written pid,
+# which can parse as some *other*, dead pid), and nothing else: past it, a dead
+# owner means the lock is stale at once. Without that, a process that died holding
+# the lock (an MCP server exiting mid-warmup kills its daemon thread before the
+# `finally` that releases) blocked every reindex for REINDEX_LOCK_STALE_S.
+REINDEX_LOCK_GRACE_S = 5.0
 
 
 def _reindex_lock_path() -> Path:
@@ -782,13 +795,22 @@ def _pid_alive_windows(pid: int) -> bool | None:
 def _lock_state(lock: Path) -> str:
     """'free', 'held' or 'stale'.
 
-    Age gates everything: a lock younger than REINDEX_LOCK_STALE_S is held, full
-    stop, and costs one stat to say so. An older one is stale only if its owner
-    is *dead* — a live pid past the age means a pass still running, which the old
-    age-only rule declared abandoned at 30 minutes while it was alive: the next
-    SessionStart then unlinked the live lock and spawned a second pass, and the
-    first pass's release deleted the second's lock. When the OS cannot say
-    (pidless lock, unknown error), the age test stands alone, as it always did.
+        age <= REINDEX_LOCK_GRACE_S      held (create-to-pid-write window)
+        age >  REINDEX_LOCK_ABANDON_S    stale, whatever the pid (bounds pid reuse)
+        otherwise, by the recorded pid:
+            owner alive                  held, at any age (F14/F15)
+            owner dead                   stale
+            cannot tell (pidless,        stale only past REINDEX_LOCK_STALE_S,
+              unreadable, OS can't say)  the old age-only rule
+
+    A live owner is never retired below the abandon age: the age-only rule once
+    declared a live long rebuild abandoned at 30 minutes, the next SessionStart
+    unlinked its lock and spawned a second pass, and the first pass's release
+    deleted the second's lock. A dead owner used to be held for the full 30
+    minutes too, which turned every crashed holder into a 30-minute blackout.
+
+    Assumes the lock is machine-local, like the index it guards: a live owner in
+    another pid namespace (a container, WSL sharing the vault) reads as dead here.
     """
     try:
         st = lock.stat()
@@ -797,13 +819,17 @@ def _lock_state(lock: Path) -> str:
     except OSError:
         return "held"  # cannot inspect it: assume the conservative answer
     age = time.time() - st.st_mtime
-    if age <= REINDEX_LOCK_STALE_S:
+    if age <= REINDEX_LOCK_GRACE_S:
         return "held"
     if age > REINDEX_LOCK_ABANDON_S:
         return "stale"
     pid = _read_lock_pid(lock)
     alive = _pid_alive(pid) if pid is not None else None
-    return "held" if alive is True else "stale"
+    if alive is True:
+        return "held"
+    if alive is False:
+        return "stale"
+    return "stale" if age > REINDEX_LOCK_STALE_S else "held"
 
 
 def reindex_lock_held() -> bool:
@@ -822,6 +848,19 @@ def _retire_stale_lock(lock: Path, judged: os.stat_result) -> bool:
     The renamed file is then verified against the stat that produced the verdict:
     if the other process already retired the stale lock and created a fresh one
     in the gap, what we renamed is *its* lock, and it goes straight back.
+
+    Residual race (known, Low, deliberately not restructured): it takes three
+    acquirers. A and B both judge the same stale lock; A retires it and creates
+    its own; B renames A's lock to B's tomb, sees the stat mismatch — and while
+    the path is empty, C's O_EXCL create succeeds. B's `os.replace(tomb, lock)`
+    then overwrites C's lock with A's. A and C both believe they own it: A's pid
+    is in the file, so C's heartbeat and release become no-ops, and both run a
+    pass. Restoring with a no-clobber link instead keeps C's lock and drops A's,
+    which is the same double owner the other way round; comparing st_ino does
+    not touch it either (B already detects the mismatch). Closing it needs a
+    real OS lock (flock/LockFileEx) on a file nobody renames. The cost of losing
+    it is two unbounded passes at once, which sqlite serialises — slower, not
+    corrupt.
     """
     tomb = lock.with_name(f"{lock.name}.stale-{os.getpid()}")
     try:
@@ -1138,7 +1177,7 @@ class EmbedIndex:
                     if rebuilding and prior is not None and prior[1] != recipe:
                         stale_row = True
                     if stale_row:
-                        if foreground and vault.is_session_path(_key_path(key, root)):
+                        if foreground and vault.is_session_path(_key_path(key, root), root):
                             continue
                         pending.append((key, mtime))
 
@@ -1147,7 +1186,7 @@ class EmbedIndex:
                 # dropped every checkpoint above), where it still matters: an
                 # interrupted reindex should have finished the memories first.
                 pending.sort(
-                    key=lambda pm: (vault.is_session_path(_key_path(pm[0], root)), -pm[1])
+                    key=lambda pm: (vault.is_session_path(_key_path(pm[0], root), root), -pm[1])
                 )
 
                 done = 0
@@ -1315,13 +1354,19 @@ class EmbedIndex:
             if not _index_path().exists():
                 return [], None
             raise
+        # A row whose BLOB is not EMBED_DIM float32s is skipped, counted, and
+        # reported: np.vstack would otherwise raise, and vector search would be off
+        # for every recall until that one row was rewritten.
+        expected_len = EMBED_DIM * 4
+        skipped = 0
         try:
             row = conn.execute("SELECT COUNT(*), COALESCE(MAX(mtime), 0) FROM embeddings").fetchone()
             # The epoch is what makes this key able to see a vector change that left
             # the row set alone — a recipe rebuild, or the path-format migration.
-            key = (project_filter, row[0], row[1], _vector_epoch(conn))
-            if _MATRIX_CACHE["key"] == key and _MATRIX_CACHE["mat"] is not None:
-                return _MATRIX_CACHE["paths"], _MATRIX_CACHE["mat"]
+            key = (str(_index_path()), project_filter, row[0], row[1], _vector_epoch(conn))
+            with _MATRIX_LOCK:
+                if _MATRIX_CACHE["key"] == key and _MATRIX_CACHE["mat"] is not None:
+                    return _MATRIX_CACHE["paths"], _MATRIX_CACHE["mat"]
 
             # Relative inside the index, absolute at the API boundary: query()'s
             # callers resolve and stat these, so a vault-relative string would
@@ -1333,24 +1378,64 @@ class EmbedIndex:
             # here silently stored the last row's path as the cache key, so every
             # lookup compared a str against a tuple and missed.
             for row_key, blob in conn.execute("SELECT path, vector FROM embeddings"):
+                if blob is None or len(blob) != expected_len:
+                    skipped += 1
+                    continue
                 p = _key_path(row_key, root)
-                if project_filter and not vault.path_in_project(p, project_filter):
+                if project_filter and not vault.path_in_project(p, project_filter, root):
                     continue
                 paths.append(str(p))
                 vectors.append(_blob_to_vec(blob))
         finally:
             conn.close()
 
+        if skipped:
+            print(
+                f"brain embed: skipped {skipped} index row(s) with a malformed vector "
+                f"(expected {expected_len} bytes); `brain reindex` rewrites them",
+                file=sys.stderr,
+            )
+
         if not paths:
-            _MATRIX_CACHE.update(key=key, paths=paths, mat=None)
+            with _MATRIX_LOCK:
+                _MATRIX_CACHE.update(key=key, paths=paths, mat=None)
             return paths, None
 
         mat = np.vstack(vectors)
         norms = np.linalg.norm(mat, axis=1)
         norms[norms == 0] = 1.0
         mat = mat / norms[:, None]
-        _MATRIX_CACHE.update(key=key, paths=paths, mat=mat)
+        with _MATRIX_LOCK:
+            _MATRIX_CACHE.update(key=key, paths=paths, mat=mat)
         return paths, mat
+
+    @classmethod
+    def malformed_vector_rows(cls, timeout: float = SQLITE_READ_TIMEOUT_S) -> int:
+        """Rows whose vector is not EMBED_DIM float32s — skipped by every query.
+
+        One SQL count, no BLOB read, for doctor's vector-index check. A missing
+        index has none. Raises IndexBusy on a locked index, like backlog().
+        """
+        try:
+            conn = _connect_ro(timeout=timeout)
+        except sqlite3.OperationalError as e:
+            if not _index_path().exists():
+                return 0
+            if _is_lock_error(e):
+                raise IndexBusy(str(e)) from e
+            raise
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM embeddings WHERE vector IS NULL OR length(vector) != ?",
+                (EMBED_DIM * 4,),
+            ).fetchone()
+        except sqlite3.OperationalError as e:
+            if _is_lock_error(e):
+                raise IndexBusy(str(e)) from e
+            raise
+        finally:
+            conn.close()
+        return int(row[0])
 
     @classmethod
     def query(

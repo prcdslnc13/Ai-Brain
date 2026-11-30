@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime
@@ -60,6 +61,43 @@ EXIT_SETTINGS_UNSAFE = 3
 
 class SettingsError(Exception):
     """The existing settings.json cannot be safely rewritten."""
+
+
+class UnsafePathError(ValueError):
+    """An install path holds a character that is unsafe inside a generated command."""
+
+
+def validate_command_path(path: object, label: str = "path", windows: bool | None = None) -> None:
+    """Reject a path that cannot be spliced into a double-quoted command string.
+
+    Hook commands and the model-facing token embed install paths between double
+    quotes and hand them to a shell. Inside those quotes `$`, a backtick and `"`
+    are live on every platform (Windows runs the commands through Git Bash), a
+    backslash is an escape on POSIX, `!` is expanded by cmd.exe's delayed expansion, and a
+    newline or other control character ends or corrupts the line. Escaping instead
+    is deliberately not done: the command token must stay two plain quoted paths so
+    it prefix-matches the permission rules and the ownership checks. Uninstall never
+    calls this, so it can still remove an install made under an odd path.
+    """
+    text = str(path)
+    if windows is None:
+        # A drive-letter or UNC path is Windows-style wherever the installer runs
+        # (the tests render Windows paths on a POSIX host); a POSIX path with a
+        # backslash is not, and must still be rejected.
+        windows = os.name == "nt" or bool(re.match(r"^([A-Za-z]:[\\/]|\\\\)", text))
+    bad = set('$`"')
+    if not windows:
+        bad.add("\\")
+    else:
+        bad.add("!")
+    for ch in text:
+        if ch in bad or ord(ch) < 32 or ord(ch) == 127:
+            shown = repr(ch) if (ord(ch) < 32 or ord(ch) == 127) else f"'{ch}'"
+            raise UnsafePathError(
+                f"the {label} {text!r} contains {shown}, which is unsafe inside the "
+                f"quoted shell command the installer generates from it. Move or rename "
+                f"that directory so its path avoids those characters, then re-run."
+            )
 
 
 # ---------------------------------------------------------------- ownership --
@@ -176,6 +214,62 @@ def backup_path_for(path: Path, now: datetime | None = None) -> Path:
     return candidate
 
 
+def write_backup(src: Path, data: bytes | None = None) -> Path:
+    """The one backup writer: a timestamped sibling of `src`, never world-readable.
+
+    `settings.json` can hold API keys in its env block, so a backup must be no
+    more permissive than the 0o600 the atomic writer's temp file gets. A plain
+    `write_bytes` would take the umask default (0o644). The file is created with
+    mode 0o600 and O_EXCL, so it is never wider than that and never overwrites.
+    Every `.brain-backup-*` file this module creates goes through here.
+    """
+    if data is None:
+        data = src.read_bytes()
+    backup = backup_path_for(src)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(backup), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except BaseException:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+_BACKUP_NAME = re.compile(r".+" + re.escape(BACKUP_SUFFIX) + r"\d{8}-\d{6}(-\d+)?$")
+
+
+def tighten_backups(*dirs: Path) -> list[Path]:
+    """Chmod 0o600 any pre-existing backup directly in `dirs` that is more open.
+
+    Earlier versions wrote backups with the umask default. POSIX only, best-effort:
+    it never raises. Only names `backup_path_for` produces are touched, and only
+    plain files, so a symlink is never followed. Returns the files it changed.
+    """
+    changed: list[Path] = []
+    if os.name == "nt":
+        return changed
+    for d in dirs:
+        try:
+            entries = list(Path(d).iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            try:
+                if not _BACKUP_NAME.match(p.name) or p.is_symlink() or not p.is_file():
+                    continue
+                if p.stat().st_mode & 0o077:
+                    os.chmod(p, 0o600)
+                    changed.append(p)
+            except OSError:
+                continue
+    return changed
+
+
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     """Write via a same-directory temp file + os.replace.
 
@@ -226,11 +320,10 @@ def save_settings(path: Path, settings: dict) -> tuple[bool, Path | None]:
         return False, None
     backup = None
     if old_bytes is not None and old_bytes.strip():
-        backup = backup_path_for(path)
         try:
-            backup.write_bytes(old_bytes)
+            backup = write_backup(path, old_bytes)
         except OSError as exc:
-            raise SettingsError(f"cannot write backup {backup}: {exc}") from exc
+            raise SettingsError(f"cannot write backup of {path}: {exc}") from exc
     atomic_write_text(path, text)
     return True, backup
 
@@ -282,9 +375,7 @@ def is_generated_launcher(path: Path) -> bool:
 
 def backup_file(path: Path) -> Path:
     """Copy `path` to a timestamped sibling (`<name>.brain-backup-<stamp>`)."""
-    backup = backup_path_for(path)
-    backup.write_bytes(path.read_bytes())
-    return backup
+    return write_backup(path)
 
 
 def newest_user_backup(path: Path) -> Path | None:
@@ -556,12 +647,18 @@ def render_hooks_template(
     a backslashed brain-launch.cmd path would reach the OS with its separators eaten.
     Forward slashes work in cmd.exe, bash and python.exe alike.
     """
-    substitutions = {
-        "__BRAIN_PYTHON__": brain_python,
-        "__BRAIN_HOOKS__": brain_hooks,
-        "__BRAIN_VAULT__": brain_vault,
-        "__BRAIN_LAUNCH__": brain_launch.replace("\\", "/") if brain_launch else "",
+    raw = {
+        "__BRAIN_PYTHON__": (brain_python, "venv python path"),
+        "__BRAIN_HOOKS__": (brain_hooks, "hooks directory"),
+        "__BRAIN_VAULT__": (brain_vault, "vault path"),
+        "__BRAIN_LAUNCH__": (brain_launch, "launcher path"),
     }
+    for value, label in raw.values():
+        if value:
+            validate_command_path(value, label)
+    substitutions = {k: v for k, (v, _) in raw.items()}
+    if brain_launch:
+        substitutions["__BRAIN_LAUNCH__"] = brain_launch.replace("\\", "/")
 
     def walk(node: object) -> object:
         if isinstance(node, str):
@@ -764,6 +861,9 @@ def main(argv: list[str] | None = None) -> int:
     except SettingsError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         print(REPAIR_HINT, file=sys.stderr)
+        return EXIT_SETTINGS_UNSAFE
+    except UnsafePathError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_SETTINGS_UNSAFE
     except OSError as exc:
         print(f"ERROR: could not write {settings_path}: {exc}", file=sys.stderr)

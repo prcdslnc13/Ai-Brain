@@ -81,6 +81,10 @@ RESTRICTED_INVOCATIONS = [
     ["save", "--project", "Ai-Brain", "--file", "SECRET", "project", "notes"],
     ["checkpoint", "--source", "pi:compact", "--from-pi", "SECRET", "Ai-Brain"],
     ["save", "user", "notes", "--file=SECRET"],
+    # Not a file read but the same class: `doctor --cwd` runs git in the directory it
+    # names, and a repo's own config can make git execute commands (2026-11-30, S1).
+    ["doctor", "--project", "Ai-Brain", "--cwd", "SECRET"],
+    ["doctor", "--cwd=SECRET"],
 ]
 
 
@@ -190,6 +194,95 @@ def test_every_path_reading_option_is_gated() -> None:
         f"cli.py reads {sorted(opened - allowed)} off disk without gating it; add the "
         f"dest to RESTRICTED_OPTIONS or route it through the vault"
     )
+
+
+# Every option of every subcommand, classified. RESTRICTED_OPTIONS is one half; this
+# is the other: options reviewed as NOT letting an unattended caller choose a local
+# path for the CLI to read, write or run something in. A new option is in neither
+# set, so this test fails until someone decides which side it belongs on -- the
+# grep test above missed `args.cwd` because it flowed into doctor.check(), not open().
+REVIEWED_SAFE_OPTIONS = {
+    ("recall", "query"): "search terms; data for the lexical/vector search",
+    ("recall", "type"): "argparse choices",
+    ("recall", "project"): "validated basename (vault.validate_project_name)",
+    ("recall", "top_k"): "int, clamped",
+    ("recall", "full_body"): "flag",
+    ("recall", "include_sessions"): "flag",
+    ("recall", "json"): "flag",
+    ("save", "type"): "argparse choices",
+    ("save", "name"): "slugified into a filename under Brain/",
+    ("save", "content"): "inline body",
+    ("save", "project"): "validated basename",
+    ("list", "type"): "argparse choices",
+    ("list", "project"): "validated basename",
+    ("list", "include_sessions"): "flag",
+    ("list", "json"): "flag",
+    ("forget", "path"): "confined to memories under Brain/ by forget_memory_archived",
+    ("checkpoint", "project"): "validated basename",
+    ("checkpoint", "summary"): "inline body",
+    ("checkpoint", "source"): "header label text",
+    ("checkpoint", "session"): "int",
+    ("checkpoint", "all_sessions"): "flag",
+    ("checkpoint", "list_sessions"): "flag",
+    ("checkpoint", "force"): "flag",
+    ("checkpoint", "json"): "flag",
+    ("reindex", "json"): "flag",
+    ("doctor", "project"): "validated basename",
+    ("doctor", "json"): "flag",
+    ("doctor", "quiet"): "flag",
+}
+
+
+def _subcommand_options() -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for action in cli.build_parser()._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        for name, sub in action.choices.items():
+            for a in sub._actions:
+                if isinstance(a, argparse._HelpAction):
+                    continue
+                found.add((name, a.dest))
+    return found
+
+
+def test_every_cli_option_is_classified() -> None:
+    options = _subcommand_options()
+    assert options, "the parser walk found nothing; the test is broken"
+    unclassified = {
+        (sub, dest) for sub, dest in options
+        if dest not in cli.RESTRICTED_OPTIONS and (sub, dest) not in REVIEWED_SAFE_OPTIONS
+    }
+    assert not unclassified, (
+        f"unclassified CLI options {sorted(unclassified)}: if one lets the caller name a "
+        f"local path (to read, write, or run anything in), add its dest to "
+        f"cli.RESTRICTED_OPTIONS; otherwise add it to REVIEWED_SAFE_OPTIONS with a reason"
+    )
+    # And the allowlist may not go stale or shadow a restricted dest.
+    assert set(REVIEWED_SAFE_OPTIONS) <= options, (
+        f"REVIEWED_SAFE_OPTIONS names options that no longer exist: "
+        f"{sorted(set(REVIEWED_SAFE_OPTIONS) - options)}"
+    )
+    assert not {d for _, d in REVIEWED_SAFE_OPTIONS} & set(cli.RESTRICTED_OPTIONS)
+
+
+def test_doctor_without_cwd_still_runs_on_the_agent_surface(
+    vault_dir: Path, agent_surface, capsys
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["doctor", "--project", "Ai-Brain", "--quiet"])
+    assert exc.value.code in (0, 1)  # 1 is an error *finding*, not a refusal
+    assert "not available on the agent surface" not in capsys.readouterr().err
+
+
+def test_doctor_cwd_still_works_for_operators(
+    vault_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.delenv(cli.AGENT_SURFACE_ENV, raising=False)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["doctor", "--project", "Ai-Brain", "--cwd", str(tmp_path), "--json"])
+    assert exc.value.code in (0, 1)
+    json.loads(capsys.readouterr().out)
 
 
 def test_restricted_options_all_exist_in_the_parser() -> None:

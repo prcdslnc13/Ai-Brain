@@ -60,6 +60,16 @@ changing anything a rule guards.
   `(OSError, ValueError)` per file; the detached reindex logs to `.index/reindex.log` — read it
   when `INDEX_STALE` persists across sessions. `embed_text()` reads `EMBED_READ_BYTES`, decoded
   incrementally.
-- **The reindex lock is pid-owned, heartbeated, and stale only when old AND dead; the recipe
-  lives on each row so a rebuild resumes.** Never plant a literal pid in a test — use
-  `conftest.dead_pid`. Drive `sync()` in tests with the stub-embedder pattern.
+- **The reindex lock is pid-owned and heartbeated: held at any age below abandon while its
+  owner lives (F14/F15), stale once its owner is dead past the 5 s grace or once it is past
+  `REINDEX_LOCK_ABANDON_S`; an unreadable pid falls back to the `REINDEX_LOCK_STALE_S` age
+  rule. The recipe lives on each row so a rebuild resumes.** Never shorten the live-owner
+  case. Never plant a literal pid in a test — use `conftest.dead_pid`. Drive `sync()` in tests
+  with the stub-embedder pattern. Assumes the lock is machine-local. The MCP warmup also
+  releases via `atexit`.
+- **`_MATRIX_CACHE` keys on the index path; a malformed vector row is skipped and reported,
+  never fatal.** Touch the cache only under `_MATRIX_LOCK`.
+- **Project recall filters by path before it parses, and scopes rg only when no vector hit is
+  in hand.** Out-of-project lexical extras occupy woven slots, so scoping with vector hits would
+  reorder results; `_project_search_scope` refuses symlinked, case-aliased and dot-named
+  directories. `test_recall_prescope.py` diffs payloads against the pre-change function.

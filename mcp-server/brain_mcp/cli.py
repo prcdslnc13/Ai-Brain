@@ -22,7 +22,8 @@ Reads BRAIN_VAULT from the environment, like everything else in this package.
         (project is inferred from the session's cwd when omitted)
     brain stats
     brain reindex [--json]
-    brain doctor [--project P] [--json] [--quiet]
+    brain doctor [--project P] [--cwd DIR] [--json] [--quiet]
+        (--cwd is refused on the agent surface)
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ from ._console import force_utf8_stdio
 
 AGENT_SURFACE_ENV = "BRAIN_AGENT_SURFACE"
 
-# Options that make the CLI read an arbitrary path off the local disk, keyed by
+# Options that make the CLI act on an arbitrary caller-chosen local path, keyed by
 # argparse dest.
 #
 # The installers pre-approve the Brain command in `permissions.allow` so proactive
@@ -59,10 +60,19 @@ AGENT_SURFACE_ENV = "BRAIN_AGENT_SURFACE"
 # from --content or stdin, list, forget, inline checkpoint, stats, doctor — is
 # untouched. Operators, timers and the pi extension invoke the venv's `brain`
 # directly, without the variable, and keep the full surface.
+#
+# `doctor --cwd` is here for a different reason, with the same shape: it points the
+# stale-uncommitted check at a caller-chosen directory, and that check runs `git log`
+# and `git status` there. A repository's own config and .gitattributes can make git
+# execute commands (core.fsmonitor, gpg.program under log.showSignature, clean
+# filters), and no set of `-c` overrides closes every one of those doors -- so an
+# unattended invocation must not choose the repo at all. The SessionStart hook calls
+# doctor.check() with the session's own directory, which is unaffected.
 RESTRICTED_OPTIONS = {
     "file": "--file/-f",
     "from_cherryd": "--from-cherryd",
     "from_pi": "--from-pi",
+    "cwd": "--cwd",
 }
 
 
@@ -83,8 +93,10 @@ def _enforce_agent_surface(args: argparse.Namespace) -> None:
     print(
         f"error: {', '.join(used)} is not available on the agent surface.\n"
         f"       This invocation is pre-approved to run unattended, so it may not\n"
-        f"       read arbitrary local files into the vault. Pass the body inline\n"
-        f"       with --content / --summary, or pipe it via stdin.\n"
+        f"       point the Brain at a caller-chosen local path: no reading files\n"
+        f"       into the vault, and no running git in a directory it names.\n"
+        f"       For a body, pass it inline with --content / --summary, or pipe it\n"
+        f"       via stdin; run `doctor` without --cwd.\n"
         f"       Operators: run the venv's `brain` executable directly, with\n"
         f"       BRAIN_VAULT set and {AGENT_SURFACE_ENV} unset — only the\n"
         f"       installer-generated brain-agent.py launcher sets it.",

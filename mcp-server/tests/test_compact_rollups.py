@@ -685,7 +685,13 @@ def test_recursive_memory_enumerations_route_through_the_predicate() -> None:
     #     can fail on Windows path forms and would drop every hit.
     #   stats counts through iter_indexable_md, which routes; its own glob is the
     #     non-recursive sessions listing.
-    exempt = {("vault.py", "_ripgrep_search"), ("vault.py", "stats")}
+    #   doctor's _check_sync_conflicts looks for conflict copies of *anything*,
+    #     bookkeeping included (`_index (conflict).md` is not a memory but is a
+    #     conflict); it excludes .index/ and archive/ itself. Its walk became one
+    #     `rglob("*.md")` in F42-83 (it was three rglobs of non-constant patterns,
+    #     which this scan could not see).
+    exempt = {("vault.py", "_ripgrep_search"), ("vault.py", "stats"),
+              ("doctor.py", "_check_sync_conflicts")}
     offenders = []
     for source in (Path(doctor.__file__), Path(vault.__file__)):
         for fn in _functions_with_markdown_enumeration(source):

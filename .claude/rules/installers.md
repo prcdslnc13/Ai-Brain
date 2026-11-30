@@ -44,3 +44,8 @@ changing anything a rule guards.
   marker sits after its frontmatter; hook templates quote every placeholder and substitute on
   parsed JSON; `brain-launch.cmd` doubles `%` and stays ASCII; `cleanup()` deletes
   `<config>/.mcp.json` only when it is a Brain-only registration.
+- **Backups have one writer, and install paths are rejected, never escaped.** Every
+  `.brain-backup-*` file comes from `brain_settings_merge.write_backup` (0o600, `O_EXCL`);
+  install tightens older ones with `tighten_backups`. Every path substituted into a generated
+  command goes through `validate_command_path` (no `$`, backtick, `"`, control characters;
+  no `\` on POSIX, no `!` on Windows). Uninstall never validates.

@@ -10,6 +10,7 @@ produced destructive advice on an ordinary session start.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -17,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from brain_mcp import doctor
+from brain_mcp.embed import EMBED_DIM
 
 PACKAGE = Path(doctor.__file__).resolve().parent
 
@@ -32,8 +34,10 @@ def index_db(vault_dir: Path) -> Path:
         "vector BLOB NOT NULL)"
     )
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    # A well-formed vector: EMBED_DIM float32s. A short blob is what
+    # INDEX_MALFORMED_ROWS reports, so a "healthy" fixture must not plant one.
     conn.execute(
-        "INSERT INTO embeddings VALUES ('user/x.md', 1.0, ?)", (b"\x00" * 16,)
+        "INSERT INTO embeddings VALUES ('user/x.md', 1.0, ?)", (b"\x00" * (EMBED_DIM * 4),)
     )
     conn.commit()
     conn.close()
@@ -147,7 +151,7 @@ def test_doctor_stays_inside_the_hook_budget_during_a_reindex(
     monkeypatch.setenv("BRAIN_EMBED", "1")
     lock = populated_vault / ".index" / "reindex.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.write_text("12345", encoding="utf-8")
+    lock.write_text(str(os.getpid()), encoding="utf-8")  # a live owner
 
     holder = sqlite3.connect(index_db, timeout=30)
     holder.execute("BEGIN EXCLUSIVE")
@@ -177,7 +181,7 @@ def test_reindex_lock_defers_index_checks(populated_vault: Path, index_db: Path)
     """
     lock = populated_vault / ".index" / "reindex.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.write_text("12345", encoding="utf-8")
+    lock.write_text(str(os.getpid()), encoding="utf-8")  # a live owner
 
     assert doctor._reindex_running() is True
     assert [f.code for f in doctor._check_vector_index(populated_vault)] == ["INDEX_BUSY"]
@@ -202,6 +206,26 @@ def test_a_stale_lock_does_not_defer_checks_forever(
     ancient = time.time() - (embed.REINDEX_LOCK_STALE_S + 60)
     os.utime(lock, (ancient, ancient))
 
+    assert doctor._reindex_running() is False
+    assert [f.code for f in doctor._check_vector_index(populated_vault)] == ["INDEX_OK"]
+
+
+def test_a_dead_owner_stops_deferring_checks_after_the_grace(
+    populated_vault: Path, index_db: Path, dead_pid: int
+) -> None:
+    """F42-70: a lock leaked by a crashed holder stops muting the index checks
+    after REINDEX_LOCK_GRACE_S, not after REINDEX_LOCK_STALE_S."""
+    import time
+
+    from brain_mcp import embed
+
+    lock = populated_vault / ".index" / "reindex.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(str(dead_pid), encoding="utf-8")
+    assert doctor._reindex_running() is True, "inside the grace the lock still counts"
+
+    past_grace = time.time() - (embed.REINDEX_LOCK_GRACE_S + 1)
+    os.utime(lock, (past_grace, past_grace))
     assert doctor._reindex_running() is False
     assert [f.code for f in doctor._check_vector_index(populated_vault)] == ["INDEX_OK"]
 
@@ -270,7 +294,7 @@ def test_doctor_passes_its_own_timeout_into_embed() -> None:
     `timeout=index_busy_timeout()`, or the 2s budget is a claim about one check
     in three again."""
     text = Path(doctor.__file__).read_text(encoding="utf-8")
-    for fn in ("backlog", "text_recipe_changed"):
+    for fn in ("backlog", "text_recipe_changed", "malformed_vector_rows"):
         calls = [m for m in re.finditer(rf"embed\.(?:EmbedIndex\.)?{fn}\(", text)]
         assert calls, f"doctor no longer calls embed.{fn}(); update this test"
         for m in calls:
@@ -278,3 +302,73 @@ def test_doctor_passes_its_own_timeout_into_embed() -> None:
             assert "index_busy_timeout()" in call, (
                 f"doctor calls embed.{fn}() without its own timeout: ({call})"
             )
+
+
+# --- INDEX_MALFORMED_ROWS (F42-83, follow-up to F42-72) ---------------------------
+# Recall skips a row whose vector is not EMBED_DIM float32s with one stderr line, so
+# the memory silently drops out of vector recall. Doctor says how many.
+
+
+def _plant(idx: Path, path: str, blob: bytes) -> None:
+    conn = sqlite3.connect(idx, timeout=5)
+    conn.execute("INSERT INTO embeddings VALUES (?, 1.0, ?)", (path, blob))
+    conn.commit()
+    conn.close()
+
+
+def test_a_short_vector_blob_is_reported(vault_dir: Path, index_db: Path) -> None:
+    _plant(index_db, "user/short.md", b"\x00" * 12)
+    _plant(index_db, "user/long.md", b"\x00" * (EMBED_DIM * 4 + 4))
+    findings = doctor._check_vector_index(vault_dir)
+    assert [f.code for f in findings] == ["INDEX_OK", "INDEX_MALFORMED_ROWS"]
+    bad = findings[1]
+    assert bad.severity == "warn"
+    assert bad.message.startswith("2 vector index row(s)")
+    # Truthful: reindex re-embeds by mtime and would leave these rows alone.
+    assert "does not replace them" in bad.hint
+    assert "brain reindex" in bad.hint
+
+
+def test_a_clean_index_reports_no_malformed_rows(vault_dir: Path, index_db: Path) -> None:
+    _plant(index_db, "user/fine.md", b"\x00" * (EMBED_DIM * 4))
+    assert [f.code for f in doctor._check_vector_index(vault_dir)] == ["INDEX_OK"]
+
+
+def test_a_lock_taken_before_the_count_degrades_to_busy(
+    vault_dir: Path, index_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """integrity_check passed, then a writer took the lock before the count ran.
+    Busy, like the rest of the index checks; never CHECK_FAILED, never a count."""
+    from brain_mcp import embed
+
+    _plant(index_db, "user/short.md", b"\x00" * 12)
+
+    def locked(cls, timeout):
+        raise embed.IndexBusy("database is locked")
+
+    monkeypatch.setattr(embed.EmbedIndex, "malformed_vector_rows", classmethod(locked))
+    findings = doctor._check_vector_index(vault_dir)
+    assert [f.code for f in findings] == ["INDEX_OK", "INDEX_BUSY"]
+    assert all(f.severity in ("ok", "info") for f in findings)
+
+
+def test_a_locked_index_never_fails_the_malformed_count(
+    populated_vault: Path, index_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end through check(): a really locked index is INDEX_BUSY, with no
+    CHECK_FAILED and no INDEX_MALFORMED_ROWS guessed from a count that never ran."""
+    _plant(index_db, "user/short.md", b"\x00" * 12)
+    monkeypatch.setattr(doctor, "index_busy_timeout", lambda: 0.05)
+    holder = sqlite3.connect(index_db, timeout=30)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        codes = [f["code"] for f in doctor.check("Widget")]
+    finally:
+        holder.rollback()
+        holder.close()
+    assert "INDEX_BUSY" in codes
+    assert "CHECK_FAILED" not in codes
+    assert "INDEX_MALFORMED_ROWS" not in codes
+    assert [f.code for f in doctor._check_vector_index(populated_vault)] == [
+        "INDEX_OK", "INDEX_MALFORMED_ROWS"
+    ]

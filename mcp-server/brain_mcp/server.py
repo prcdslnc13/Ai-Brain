@@ -7,6 +7,7 @@ Exposes the Ai-Brain vault as a small, typed tool surface that any MCP-capable c
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import math
 import os
@@ -289,6 +290,54 @@ def _err(msg: str) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps({"error": msg}))]
 
 
+_FALSE_STRINGS = frozenset({"", "0", "false", "no", "off", "n", "f"})
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y", "t"})
+
+
+def _as_bool(val, default: bool = False) -> bool:
+    """A boolean tool argument, read the way the client meant it.
+
+    The schema says boolean, but MCP clients (local models especially) send
+    "false" as a string, and `bool("false")` is True — so `full_body: "false"`
+    turned full bodies *on*. Every bool argument in this module goes through
+    here; a test fails on `bool(args...)`. Unrecognised strings fall back to
+    `default` rather than guessing.
+    """
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in _FALSE_STRINGS:
+            return False
+        if s in _TRUE_STRINGS:
+            return True
+    return default
+
+
+class _BadArg(ValueError):
+    pass
+
+
+def _top_k_arg(val) -> int | None:
+    """`top_k` as an int, or None for "use the default" (render clamps both)."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise _BadArg("top_k must be an integer")
+    try:
+        if isinstance(val, str):
+            return int(val.strip())
+        if isinstance(val, float) and not val.is_integer():
+            raise ValueError
+        return int(val)
+    except (TypeError, ValueError):
+        raise _BadArg("top_k must be an integer") from None
+
+
 # One tool call at a time, as before. The vault and embedding code were written for
 # one caller per process (module-level caches, a lazily built embedder), and the
 # move below is about keeping the event loop free, not about running tools in
@@ -337,15 +386,19 @@ def _call_tool_sync(name: str, arguments: dict | None) -> list[TextContent]:
                 budget_kb = min(budget_kb, requested)
             return _ok(vault.session_start_bundle(
                 args.get("project"), budget_kb=budget_kb,
-                slim=bool(args.get("slim", False))))
+                slim=_as_bool(args.get("slim"))))
         if name == "brain_recall":
+            try:
+                top_k = _top_k_arg(args.get("top_k"))
+            except _BadArg as e:
+                return _err(str(e))
             payload = render.recall_payload(
                 query=args["query"],
                 mtype=args.get("type"),
                 project=args.get("project"),
-                top_k=int(args.get("top_k", render.DEFAULT_TOP_K)),
-                full_body=bool(args.get("full_body", False)),
-                include_sessions=bool(args.get("include_sessions", False)),
+                top_k=top_k,
+                full_body=_as_bool(args.get("full_body")),
+                include_sessions=_as_bool(args.get("include_sessions")),
             )
             return _text(render.render_recall(payload))
         if name == "brain_save":
@@ -368,7 +421,7 @@ def _call_tool_sync(name: str, arguments: dict | None) -> list[TextContent]:
             payload = render.list_payload(
                 mtype=args.get("type"),
                 project=args.get("project"),
-                include_sessions=bool(args.get("include_sessions", False)),
+                include_sessions=_as_bool(args.get("include_sessions")),
             )
             return _text(render.render_list(payload))
         if name == "brain_forget":
@@ -411,12 +464,19 @@ def _background_embed_warmup() -> None:
         # checks the lock on its *foreground* path, so nothing else stopped it.
         if not embed.acquire_reindex_lock():
             return
+        # This thread is a daemon, so an interpreter exit mid-sync (the client
+        # closing stdin ends run()) kills it without running the `finally` below,
+        # and the lock outlived the process. atexit runs on that normal exit;
+        # release checks pid ownership, so a late or duplicate call is harmless.
+        # A hard kill skips both — _lock_state's dead-owner rule covers that.
+        atexit.register(embed.release_reindex_lock)
         try:
             # Off the critical path already — take the whole backlog, not the
             # 5s foreground slice a recall would get.
             embed.EmbedIndex.sync(budget_seconds=0)
         finally:
             embed.release_reindex_lock()
+            atexit.unregister(embed.release_reindex_lock)
     except Exception as e:
         print(f"brain embed background warmup: {e}", file=sys.stderr)
 
