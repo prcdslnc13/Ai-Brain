@@ -593,38 +593,47 @@ def _installs_path(repo_dir: Path) -> Path:
     return Path(repo_dir) / INSTALLS_FILE
 
 
-def recorded_installs(repo_dir: Path) -> list[Path]:
+def _read_installs(repo_dir: Path) -> dict:
+    try:
+        data = json.loads(_installs_path(repo_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def recorded_installs(repo_dir: Path, key: str = "config_dirs") -> list[Path]:
     """Config dirs setup has installed into, as recorded at the repo root.
 
     The venv is shared by every config dir, so uninstall must find all of them before
     deleting it -- and a config dir can be any path, not just `~/.claude*`. A missing
     or unreadable record is an empty list: it only ever adds candidates to check.
+    `key="antigravity_plugins"` lists the Antigravity plugin directories instead,
+    which reference the same venv.
     """
-    try:
-        data = json.loads(_installs_path(repo_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    dirs = data.get("config_dirs") if isinstance(data, dict) else None
+    dirs = _read_installs(repo_dir).get(key)
     return [Path(d) for d in dirs if isinstance(d, str)] if isinstance(dirs, list) else []
 
 
-def _write_installs(repo_dir: Path, dirs: list[Path]) -> None:
-    unique = sorted({str(d) for d in dirs})
-    atomic_write_text(_installs_path(repo_dir), json.dumps({"config_dirs": unique}, indent=2) + "\n")
+def _write_installs(repo_dir: Path, dirs: list[Path], key: str = "config_dirs") -> None:
+    # Every other key is carried over: the Claude config dirs and the Antigravity
+    # plugin dirs share this file, and rewriting one list must not drop the other.
+    data = _read_installs(repo_dir)
+    data[key] = sorted({str(d) for d in dirs})
+    atomic_write_text(_installs_path(repo_dir), json.dumps(data, indent=2) + "\n")
 
 
-def record_install(repo_dir: Path, claude_dir: Path) -> None:
-    dirs = recorded_installs(repo_dir)
+def record_install(repo_dir: Path, claude_dir: Path, key: str = "config_dirs") -> None:
+    dirs = recorded_installs(repo_dir, key)
     if str(claude_dir) not in {str(d) for d in dirs}:
-        _write_installs(repo_dir, dirs + [Path(claude_dir)])
+        _write_installs(repo_dir, dirs + [Path(claude_dir)], key)
 
 
-def forget_installs(repo_dir: Path, claude_dirs: list[Path]) -> None:
+def forget_installs(repo_dir: Path, claude_dirs: list[Path], key: str = "config_dirs") -> None:
     gone = {str(d) for d in claude_dirs}
-    dirs = recorded_installs(repo_dir)
+    dirs = recorded_installs(repo_dir, key)
     kept = [d for d in dirs if str(d) not in gone]
     if len(kept) != len(dirs):
-        _write_installs(repo_dir, kept)
+        _write_installs(repo_dir, kept, key)
 
 
 def render_hooks_template(
@@ -636,6 +645,33 @@ def render_hooks_template(
     brain_launch: str = "",
 ) -> dict:
     """Substitute the placeholders and return the template's `hooks` block.
+
+    The Claude Code hook templates wrap their events in a top-level `hooks` key;
+    everything else -- validation, substitution on the parsed structure -- is
+    `render_json_template`, which the Antigravity plugin templates share.
+    """
+    data = render_json_template(
+        template_text,
+        brain_python=brain_python,
+        brain_hooks=brain_hooks,
+        brain_vault=brain_vault,
+        brain_launch=brain_launch,
+    )
+    block = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        raise SettingsError("hooks template does not contain a `hooks` object")
+    return block
+
+
+def render_json_template(
+    template_text: str,
+    *,
+    brain_python: str = "",
+    brain_hooks: str = "",
+    brain_vault: str = "",
+    brain_launch: str = "",
+) -> object:
+    """Validate every path, then substitute the placeholders in a parsed JSON template.
 
     Substitution happens on the PARSED structure, never on the JSON text. A
     backslash path spliced into JSON source is an escape sequence, not a path:
@@ -675,11 +711,8 @@ def render_hooks_template(
     try:
         data = json.loads(template_text)
     except json.JSONDecodeError as exc:
-        raise SettingsError(f"hooks template is not valid JSON: {exc}") from exc
-    block = walk(data.get("hooks") if isinstance(data, dict) else None)
-    if not isinstance(block, dict):
-        raise SettingsError("hooks template does not contain a `hooks` object")
-    return block
+        raise SettingsError(f"template is not valid JSON: {exc}") from exc
+    return walk(data)
 
 
 def _assert_block_is_ownable(block: dict, hooks_dir: str, launch_cmd: str) -> None:
@@ -783,6 +816,333 @@ def prune(settings_path: Path, *, brain_hooks: str = "", brain_launch: str = "")
         "backup": str(backup) if backup else "",
         "auto_memory": auto_memory,
     }
+
+
+# -------------------------------------------------------------- antigravity --
+#
+# The Antigravity CLI (`agy`) gets the Brain as a plugin directory the installer
+# writes to `<antigravity config dir>/plugins/ai-brain/`, plus MCP allow rules in
+# `<antigravity cli dir>/settings.json`. The shared pieces live here, beside the
+# Claude Code merge, so brain-setup.py and brain-uninstall.py cannot drift on what
+# they write, what they recognise as theirs, or which tools are pre-approved.
+
+ANTIGRAVITY_PLUGIN = "ai-brain"
+ANTIGRAVITY_MCP_SERVER = "brain"
+# How Antigravity addresses a plugin's MCP server: `<plugin>_<server key>`
+# (measured against agy 1.5.20, ANTIGRAVITY-CLI-PLAN.md M0b).
+ANTIGRAVITY_SERVER_ID = f"{ANTIGRAVITY_PLUGIN}_{ANTIGRAVITY_MCP_SERVER}"
+
+# JSON cannot carry MANAGED_MARKER, so the plugin directory as a whole is claimed by
+# this sidecar. A directory named ai-brain without it is somebody else's plugin:
+# install refuses to write into it and uninstall refuses to delete from it.
+ANTIGRAVITY_SIDECAR = ".managed-by-ai-brain.json"
+ANTIGRAVITY_LAUNCHER = "brain-launch.cmd"
+
+# The repo's antigravity/hooks/<name>.py scripts hooks.json runs, in event order.
+ANTIGRAVITY_HOOK_SCRIPTS = ("session_start", "pre_invocation", "stop")
+
+# Every file the installer renders into the plugin, as plugin-relative paths. The
+# Windows launcher is written separately (brain-setup.py owns the batch encoding).
+ANTIGRAVITY_RENDERED_FILES = (
+    "plugin.json", "mcp_config.json", "hooks.json",
+    "rules/AGENTS.md", "skills/brain/SKILL.md",
+)
+# Everything install has ever written there, which is all uninstall may delete.
+ANTIGRAVITY_MANAGED_FILES = ANTIGRAVITY_RENDERED_FILES + (ANTIGRAVITY_LAUNCHER,)
+
+# Tool names an earlier installer pre-approved and this one no longer does. Prune
+# must keep recognising them, or a dropped tool keeps a standing approval forever.
+ANTIGRAVITY_RETIRED_TOOLS: tuple = ()
+
+
+class PluginDirError(Exception):
+    """The plugin directory exists and is not ours to write into."""
+
+
+def antigravity_tools() -> tuple:
+    """The MCP tools Antigravity may call unattended: AGENT_SUBCOMMANDS, as tools.
+
+    Derived, never redeclared: the CLI pre-approval and this one must not drift. The
+    MCP server has no file-import option on any of these, so the BRAIN_AGENT_SURFACE
+    gate the CLI needs has no counterpart to enforce here.
+    """
+    return tuple(f"brain_{sub}" for sub in AGENT_SUBCOMMANDS)
+
+
+def antigravity_rule(tool: str) -> str:
+    return f"mcp({ANTIGRAVITY_SERVER_ID}/{tool})"
+
+
+def antigravity_allow_rules() -> list:
+    return [antigravity_rule(t) for t in antigravity_tools()]
+
+
+def is_antigravity_brain_rule(rule: object) -> bool:
+    """True for an allow rule this installer writes or has ever written.
+
+    Exact matches only, unlike `is_brain_permission_rule`: every rule shape ever
+    written is a known string, and a user's own rule for another tool on our
+    server (say `brain_session_start`, approved from a prompt) is theirs to keep.
+    """
+    if not isinstance(rule, str):
+        return False
+    known = antigravity_tools() + tuple(ANTIGRAVITY_RETIRED_TOOLS)
+    return rule in {antigravity_rule(t) for t in known}
+
+
+def _allow_list(settings: dict, create: bool) -> list | None:
+    """`settings["permissions"]["allow"]`, refusing shapes we cannot safely edit."""
+    perms = settings.get("permissions")
+    if perms is None:
+        if not create:
+            return None
+        perms = settings["permissions"] = {}
+    if not isinstance(perms, dict):
+        raise SettingsError("`permissions` is not a JSON object; refusing to rewrite it")
+    allow = perms.get("allow")
+    if allow is None:
+        if not create:
+            return None
+        allow = perms["allow"] = []
+    if not isinstance(allow, list):
+        raise SettingsError("`permissions.allow` is not a JSON list; refusing to rewrite it")
+    return allow
+
+
+def merge_antigravity_rules(settings: dict) -> int:
+    """Add the Brain's MCP allow rules; return how many were added.
+
+    The user's rules keep their place and order: a rule of ours already present
+    stays where it is, a missing one is appended, a retired one is dropped. So a
+    second run changes nothing, and nothing the user wrote moves.
+    """
+    allow = _allow_list(settings, create=True)
+    wanted = antigravity_allow_rules()
+    kept: list = []
+    for rule in allow:
+        if is_antigravity_brain_rule(rule) and (rule not in wanted or rule in kept):
+            continue  # retired, or a duplicate of ours
+        kept.append(rule)
+    added = [r for r in wanted if r not in kept]
+    allow[:] = kept + added
+    return len(added)
+
+
+def prune_antigravity_rules(settings: dict) -> int:
+    """Uninstall counterpart: remove every rule `is_antigravity_brain_rule` claims.
+
+    An `allow` (and then `permissions`) left empty by the removal is dropped, as
+    `prune_permission_rules` does for Claude Code.
+    """
+    allow = _allow_list(settings, create=False)
+    if allow is None:
+        return 0
+    kept = [r for r in allow if not is_antigravity_brain_rule(r)]
+    removed = len(allow) - len(kept)
+    if not removed:
+        return 0
+    perms = settings["permissions"]
+    if kept:
+        perms["allow"] = kept
+    else:
+        perms.pop("allow", None)
+        if not perms:
+            settings.pop("permissions", None)
+    return removed
+
+
+def merge_antigravity_settings(settings_path: Path) -> dict:
+    """Install the allow rules into Antigravity's settings.json.
+
+    Same contract as the Claude merge: an unparseable file raises SettingsError and is
+    left byte-identical, a missing one is created, a write happens only when the
+    content changes, with a 0o600 backup first and an atomic replace.
+    """
+    settings = load_settings(settings_path)
+    added = merge_antigravity_rules(settings)
+    wrote, backup = save_settings(settings_path, settings)
+    return {"added": added, "wrote": wrote, "backup": str(backup) if backup else ""}
+
+
+def prune_antigravity_settings(settings_path: Path) -> dict:
+    settings = load_settings(settings_path)
+    removed = prune_antigravity_rules(settings)
+    wrote, backup = save_settings(settings_path, settings) if removed else (False, None)
+    return {"removed": removed, "wrote": wrote, "backup": str(backup) if backup else ""}
+
+
+def validate_cmd_exe_path(path: object, label: str = "path") -> None:
+    """`validate_command_path` for a path cmd.exe parses, plus `%`.
+
+    Antigravity runs a hook command through `cmd /c` on Windows (Claude Code runs it
+    through Git Bash, where `%` is inert). cmd.exe expands `%NAME%` even inside double
+    quotes, so a `%` in the launcher's path would splice an environment variable in.
+    """
+    validate_command_path(path, label, windows=True)
+    if "%" in str(path):
+        raise UnsafePathError(
+            f"the {label} {str(path)!r} contains '%', which cmd.exe expands inside the "
+            f"hook command the installer generates from it. Move or rename that "
+            f"directory so its path avoids it, then re-run."
+        )
+
+
+def _dump_json(data: object) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def render_antigravity_plugin(
+    templates_dir: Path,
+    *,
+    windows: bool,
+    brain_python: str,
+    brain_vault: str,
+    brain_hooks: str = "",
+    brain_launch: str = "",
+    include_hooks: bool = True,
+) -> dict:
+    """Render the plugin's files as {plugin-relative path: text}. Writes nothing.
+
+    Paths go through `render_json_template`, so through `validate_command_path`, the
+    same as the Claude hooks; `BRAIN_VAULT` follows the platform pattern (an env
+    prefix in each POSIX command; on Windows the generated brain-launch.cmd sets it
+    and the command names the launcher and a fixed hook name). A placeholder left
+    unsubstituted is an error, not a file Antigravity would then run.
+    """
+    src = Path(templates_dir) / "antigravity"
+
+    def read(name: str) -> str:
+        return (src / name).read_text(encoding="utf-8")
+
+    files = {
+        "plugin.json": _dump_json(render_json_template(read("plugin.json"))),
+        "mcp_config.json": _dump_json(render_json_template(
+            read("mcp_config.json"), brain_python=brain_python, brain_vault=brain_vault)),
+    }
+    if include_hooks:
+        if windows:
+            validate_cmd_exe_path(brain_launch, "launcher path")
+            hooks = render_json_template(read("hooks.win.json"), brain_launch=brain_launch)
+        else:
+            hooks = render_json_template(
+                read("hooks.json"),
+                brain_python=brain_python, brain_hooks=brain_hooks, brain_vault=brain_vault)
+        files["hooks.json"] = _dump_json(hooks)
+    files["rules/AGENTS.md"] = read("rules/AGENTS.md")
+    files["skills/brain/SKILL.md"] = read("skills/brain/SKILL.md")
+    leftover = sorted(rel for rel, text in files.items() if re.search(r"__BRAIN_[A-Z_]+__", text))
+    if leftover:
+        raise SettingsError(f"unsubstituted placeholder in the rendered {', '.join(leftover)}")
+    return files
+
+
+def antigravity_plugin_dir(config_dir: Path) -> Path:
+    return Path(config_dir) / "plugins" / ANTIGRAVITY_PLUGIN
+
+
+def is_managed_plugin_dir(plugin_dir: Path) -> bool:
+    return has_managed_marker(Path(plugin_dir) / ANTIGRAVITY_SIDECAR)
+
+
+def _sidecar_text() -> str:
+    return _dump_json({
+        "managed-by": MANAGED_MARKER,
+        "note": (
+            "Written by brain-setup.py --with-antigravity. brain-uninstall.py "
+            "--with-antigravity removes this plugin's files only while this file is here."
+        ),
+    })
+
+
+def _write_if_changed(path: Path, text: str, managed: bool) -> tuple:
+    """(wrote, backup). An identical file is left alone, so a re-run touches nothing."""
+    try:
+        if path.is_file() and path.read_bytes() == text.encode("utf-8"):
+            return False, None
+    except OSError:
+        pass
+    if managed:
+        return True, write_managed_text(path, text)
+    atomic_write_text(path, text)
+    return True, None
+
+
+def _is_ours(path: Path, rel: str) -> bool:
+    """Inside a claimed plugin dir: is this file one we may replace or delete?"""
+    if rel.endswith(".md"):
+        return has_managed_marker(path)
+    if rel == ANTIGRAVITY_LAUNCHER:
+        return is_generated_launcher(path)
+    return True  # the sidecar vouches for the JSON files
+
+
+def install_antigravity_plugin(plugin_dir: Path, files: dict, keep: tuple = ()) -> dict:
+    """Write the rendered plugin into `plugin_dir`, which must be absent, empty or ours.
+
+    An existing directory without the sidecar is refused rather than backed up: a
+    renamed copy beside it would sit in `plugins/` and be discovered as a second
+    `ai-brain` plugin. The sidecar is written FIRST, so an interrupted install leaves
+    a directory the next run recognises and completes. Files of ours that this
+    render no longer produces (hooks.json while the hook scripts are absent, the
+    launcher off Windows) are removed unless named in `keep`.
+    """
+    plugin_dir = Path(plugin_dir)
+    if plugin_dir.exists() or plugin_dir.is_symlink():
+        if not plugin_dir.is_dir() or plugin_dir.is_symlink():
+            raise PluginDirError(f"{plugin_dir} exists and is not a plain directory")
+        if any(plugin_dir.iterdir()) and not is_managed_plugin_dir(plugin_dir):
+            raise PluginDirError(
+                f"{plugin_dir} already exists and has no {ANTIGRAVITY_SIDECAR}, so it is "
+                f"not a plugin this installer wrote. Refusing to write into it; move it "
+                f"aside (outside the plugins directory) and re-run."
+            )
+    written: list = []
+    backups: list = []
+    if _write_if_changed(plugin_dir / ANTIGRAVITY_SIDECAR, _sidecar_text(), managed=True)[0]:
+        written.append(ANTIGRAVITY_SIDECAR)
+    for rel, text in files.items():
+        wrote, backup = _write_if_changed(plugin_dir / rel, text, managed=rel.endswith(".md"))
+        if wrote:
+            written.append(rel)
+        if backup is not None:
+            backups.append(str(backup))
+    removed: list = []
+    for rel in ANTIGRAVITY_MANAGED_FILES:
+        path = plugin_dir / rel
+        if rel in files or rel in keep or not path.is_file() or not _is_ours(path, rel):
+            continue
+        path.unlink()
+        removed.append(rel)
+    return {"written": written, "backups": backups, "removed": removed}
+
+
+def remove_antigravity_plugin(plugin_dir: Path) -> dict:
+    """Uninstall counterpart: delete what install wrote, and the directory if empty.
+
+    Nothing is touched without the sidecar. With it, only the names in
+    `ANTIGRAVITY_MANAGED_FILES` are candidates, and a Markdown file or launcher at one
+    of those names must still carry its own marker. Anything else in the directory
+    is the user's and stays, and then so does the directory.
+    """
+    plugin_dir = Path(plugin_dir)
+    if not plugin_dir.is_dir():
+        return {"status": "absent", "removed": [], "left": []}
+    if not is_managed_plugin_dir(plugin_dir):
+        return {"status": "unmarked", "removed": [], "left": []}
+    removed: list = []
+    for rel in ANTIGRAVITY_MANAGED_FILES:
+        path = plugin_dir / rel
+        if path.is_file() and _is_ours(path, rel):
+            path.unlink()
+            removed.append(rel)
+    (plugin_dir / ANTIGRAVITY_SIDECAR).unlink()
+    for sub in ("skills/brain", "skills", "rules", ""):
+        try:
+            (plugin_dir / sub).rmdir()
+        except OSError:
+            pass  # not empty, or already gone
+    left = sorted(str(p.relative_to(plugin_dir)) for p in plugin_dir.rglob("*")) if plugin_dir.exists() else []
+    return {"status": "partial" if plugin_dir.exists() else "removed", "removed": removed, "left": left}
 
 
 # ---------------------------------------------------------------------- CLI --

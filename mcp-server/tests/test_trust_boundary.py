@@ -256,14 +256,17 @@ def test_every_model_facing_renderer_fences() -> None:
 def test_the_templates_teach_the_convention() -> None:
     """A fence the model has never been told about is decoration.
 
-    Three templates carry behavioural guidance — global CLAUDE.md (Claude Code), the
-    brain skill (its syntax reference), and AGENTS-brain.md (pi, and the source the pi
-    extension strips its own guidance from). All three must name the markers.
+    Five templates carry behavioural guidance — global CLAUDE.md (Claude Code), the
+    brain skill (its syntax reference), AGENTS-brain.md (pi, and the source the pi
+    extension strips its own guidance from), and the Antigravity plugin's rules and
+    skill. All five must name the markers.
     """
     for rel in (
         "templates/global-CLAUDE.md",
         "templates/skills/brain/SKILL.md",
         "templates/AGENTS-brain.md",
+        "templates/antigravity/rules/AGENTS.md",
+        "templates/antigravity/skills/brain/SKILL.md",
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert vault.MEMORY_FENCE_BEGIN in text, f"{rel} never names the fence"

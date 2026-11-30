@@ -79,13 +79,15 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 from _common import (
+    TAIL_BLOCK,
     append_activity,
     emit,
+    iter_lines_backwards,
     now_stamp,
+    parse_timestamp,
     project_basename,
     read_payload,
 )
@@ -148,39 +150,11 @@ def _role(obj: dict) -> str | None:
 _USER_HINT_RE = re.compile(rb'"(?:type|role)"\s*:\s*"user"')
 _ASSISTANT_HINT_RE = re.compile(rb'"(?:type|role)"\s*:\s*"assistant"')
 
-_TAIL_BLOCK = 64 * 1024
-
-
-def _iter_lines_backwards(path: Path, block: int = _TAIL_BLOCK):
-    """Yield the file's lines as bytes, last line first, reading in blocks
-    from the end so the cost of reaching the last turn is the size of that
-    turn, not of the session."""
-    with path.open("rb") as f:
-        f.seek(0, os.SEEK_END)
-        pos = f.tell()
-        # Fragments of the line still being assembled, latest-in-file first.
-        # They are joined once, when the newline that starts the line shows
-        # up; prepending each block to a growing buffer instead copied (and
-        # re-split) the whole line per block, which is quadratic: one 50 MB
-        # tool_result line took 6 s, past the hook's 5 s budget.
-        pending: list[bytes] = []
-        while pos > 0:
-            step = min(block, pos)
-            pos -= step
-            f.seek(pos)
-            data = f.read(step)
-            if b"\n" not in data:
-                pending.append(data)
-                continue
-            pieces = data.split(b"\n")
-            pending.append(pieces[-1])
-            yield b"".join(reversed(pending))
-            for line in reversed(pieces[1:-1]):
-                yield line
-            pending = [pieces[0]]
-        first = b"".join(reversed(pending))
-        if first:
-            yield first
+# The backwards reader and the timestamp parser live in _common (shared with
+# antigravity/hooks/stop.py); these names are kept for the tests that use them.
+_TAIL_BLOCK = TAIL_BLOCK
+_iter_lines_backwards = iter_lines_backwards
+_parse_timestamp = parse_timestamp
 
 
 def _loads(raw: bytes) -> dict | None:
@@ -189,20 +163,6 @@ def _loads(raw: bytes) -> dict | None:
     except ValueError:
         return None
     return obj if isinstance(obj, dict) else None
-
-
-def _parse_timestamp(value) -> float | None:
-    """Claude Code stamps every transcript entry with an ISO-8601 UTC time
-    (`2026-09-13T21:52:01.131Z`). Epoch seconds, or None when absent/odd."""
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
 
 
 def _analyze_last_turn(transcript_path: str | None) -> tuple[str, str, int, float | None]:

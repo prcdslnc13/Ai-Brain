@@ -10,6 +10,9 @@ callers need the same output format:
   reads a pi (pi.dev) session JSONL. The pi extension in `pi/extensions/`
   decides *when* to checkpoint and shells out to that flag rather than
   rendering anything itself, so there is still exactly one renderer.
+  `brain checkpoint --from-antigravity` reads the Antigravity CLI's (`agy`)
+  `transcript_full.jsonl`; agy has no compaction or exit event, so its Stop
+  hook is the caller there.
 
 The second case is why this module exists. A harness that cannot call us back
 loses everything when the model hits its context ceiling, and the local-model
@@ -444,6 +447,169 @@ def parse_pi_session(path: Path) -> dict:
     }
 
 
+# ---------- Antigravity CLI (agy) transcript JSONL ----------
+#
+# Measured against agy 1.5.20 (ANTIGRAVITY-CLI-PLAN.md). One *step* per line:
+# `step_index` (int), `source` (USER_EXPLICIT, MODEL, SYSTEM, SYSTEM_SDK),
+# `type` (USER_INPUT, PLANNER_RESPONSE, SYSTEM_MESSAGE, GENERIC, ...), `status`
+# (DONE, ERROR), `created_at`, `content` (str, absent or null), and on a
+# PLANNER_RESPONSE `tool_calls: [{"name", "args"}]`. GENERIC steps are tool
+# results. SYSTEM_MESSAGE steps are hook and system injections -- the Brain
+# preload, a Stop-hook gate reason -- and are never user turns: quoting the
+# gate reason as "what the user asked for" would put the Brain's own words in
+# the user's mouth in the next session's preload.
+
+class AntigravityTranscriptError(RuntimeError):
+    """The transcript is missing, unreadable, or holds no agy steps."""
+
+
+ANTIGRAVITY_USER_INPUT = "USER_INPUT"
+ANTIGRAVITY_PLANNER_RESPONSE = "PLANNER_RESPONSE"
+# How agy records a call to *any* MCP tool; the real tool is in args.ToolName.
+ANTIGRAVITY_MCP_CALL = "call_mcp_tool"
+# The tool names that count as "the model saved to the Brain" -- what stop.py's
+# BRAIN_SAVE_TOOL_NAMES holds in bare form.
+BRAIN_SAVE_TOOLS = frozenset({"brain_save", "brain_checkpoint"})
+
+# agy wraps what the user typed in <USER_REQUEST> and appends its own blocks
+# after it (<ADDITIONAL_METADATA> with the local time, <USER_SETTINGS_CHANGE>
+# on a model switch). A wrapper cut off by a truncated write keeps its text.
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)(?:</USER_REQUEST>|\Z)", re.DOTALL)
+# Without a wrapper, those trailing blocks are still agy's, not the user's.
+_AGY_TRAILING_BLOCK_RE = re.compile(
+    r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?(?:</\1>|\Z)", re.DOTALL)
+
+
+def antigravity_user_text(content) -> str:
+    """The user's own text from a USER_INPUT step's content, or ''."""
+    if not isinstance(content, str):
+        return ""
+    requests = _AGY_USER_REQUEST_RE.findall(content)
+    if requests:
+        return "\n\n".join(r.strip() for r in requests if r.strip())
+    return _AGY_TRAILING_BLOCK_RE.sub("", content).strip()
+
+
+def antigravity_tool_name(call) -> str:
+    """The name a checkpoint and the save gate should see for one agy tool call.
+
+    An MCP call is recorded as `call_mcp_tool` with the real tool in
+    `args.ToolName` (server in `args.ServerName`, e.g. `ai-brain_brain`), so it
+    is reported by that ToolName: `brain_save`, not `call_mcp_tool`. Anything
+    malformed is '?', like the other parsers. THE definition -- the agy hooks
+    import it rather than re-reading `args` themselves.
+    """
+    if not isinstance(call, dict):
+        return "?"
+    name = call.get("name")
+    if not isinstance(name, str) or not name:
+        return "?"
+    if name == ANTIGRAVITY_MCP_CALL:
+        args = call.get("args")
+        tool = args.get("ToolName") if isinstance(args, dict) else None
+        if isinstance(tool, str) and tool:
+            return tool
+    return name
+
+
+def is_brain_save_call(call) -> bool:
+    """True when one agy tool call is a brain_save / brain_checkpoint call."""
+    return antigravity_tool_name(call) in BRAIN_SAVE_TOOLS
+
+
+def antigravity_conversation_id(path: Path) -> str:
+    """The conversation id for a transcript path.
+
+    agy writes `.../brain/<conversationId>/.system_generated/logs/<file>.jsonl`;
+    for that shape the id is the `<conversationId>` directory. Any other path
+    (a copy, a fixture) falls back to the file stem.
+    """
+    parts = Path(path).parts
+    if len(parts) >= 4 and parts[-2] == "logs" and parts[-3] == ".system_generated":
+        return parts[-4]
+    return Path(path).stem
+
+
+def _int_or_none(value):
+    # bool is an int subclass; `"step_index": true` is not a step index.
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def parse_antigravity_transcript(path: Path) -> dict:
+    """Same shape parse_claude_transcript returns, plus agy metadata.
+
+    The transcript has no cwd, so `cwd` is '' and `project` is None: the caller
+    (the Stop hook, from its payload's `cwd`; the CLI, from its positional
+    argument) supplies the project. Tool *calls* drive the histogram, as for pi
+    and cherryd; a denied call stays in it, and `ended_in_error` says whether
+    the last step failed.
+    """
+    path = Path(path).expanduser()
+    if not path.exists():
+        raise AntigravityTranscriptError(f"no such transcript: {path}")
+    if path.is_dir():
+        raise AntigravityTranscriptError(
+            f"{path} is a directory; pass its .system_generated/logs/transcript_full.jsonl")
+    try:
+        objects = list(_iter_json_objects(path))
+    except OSError as e:
+        raise AntigravityTranscriptError(f"cannot read {path}: {e}") from e
+
+    user_msgs: list[str] = []
+    assistant_msgs: list[str] = []
+    tool_calls: list[str] = []
+    steps = 0
+    system_messages = 0
+    last_step_index = None
+    created_at = None
+    last_status = None
+    for obj in objects:
+        stype = obj.get("type")
+        if not isinstance(stype, str) or not stype:
+            continue  # not a step
+        steps += 1
+        idx = _int_or_none(obj.get("step_index"))
+        if idx is not None and (last_step_index is None or idx > last_step_index):
+            last_step_index = idx
+        if created_at is None and isinstance(obj.get("created_at"), str):
+            created_at = obj["created_at"]
+        status = obj.get("status")
+        last_status = status if isinstance(status, str) else None
+
+        if stype == ANTIGRAVITY_USER_INPUT:
+            text = antigravity_user_text(obj.get("content"))
+            if text:
+                user_msgs.append(text)
+        elif stype == ANTIGRAVITY_PLANNER_RESPONSE:
+            text = _as_text(obj.get("content"))
+            if text:
+                assistant_msgs.append(text)
+            calls = obj.get("tool_calls")
+            for call in calls if isinstance(calls, list) else []:
+                tool_calls.append(antigravity_tool_name(call))
+        elif stype == "SYSTEM_MESSAGE":
+            system_messages += 1
+        # GENERIC (tool results) and unknown types carry nothing a checkpoint uses.
+
+    if not steps:
+        raise AntigravityTranscriptError(f"{path} is not an agy transcript (no steps)")
+
+    return {
+        "user_msgs": user_msgs,
+        "assistant_msgs": assistant_msgs,
+        "tool_calls": tool_calls,
+        "session_id": antigravity_conversation_id(path),
+        "created_at": created_at,
+        "cwd": "",
+        "project": None,
+        "transcript_file": str(path),
+        "last_step_index": last_step_index,
+        "step_count": steps,
+        "system_messages": system_messages,
+        "ended_in_error": last_status == "ERROR",
+    }
+
+
 # ---------- checkpoint rendering ----------
 
 def render_checkpoint(parsed: dict, *, source: str, project: str | None) -> str:
@@ -617,5 +783,56 @@ def checkpoint_pi(session_path: Path, *, project: str | None = None,
     body = render_checkpoint(parsed, source=source, project=result["project"])
     result["written"] = _vault.write_checkpoint(result["project"], body)
     state[key] = parsed["last_entry_id"]
+    _save_state(state)
+    return result
+
+
+def checkpoint_antigravity(transcript_path: Path, *, project: str | None = None,
+                           cwd: str | None = None, source: str = "antigravity",
+                           force: bool = False) -> dict:
+    """Write a checkpoint for one agy conversation, skipping when nothing is new.
+
+    The transcript carries no cwd, so the project is the caller's: `project` (a
+    basename, the CLI's positional) or `cwd` (the hook payload's, keyed through
+    `vault.project_basename` like every other harness). With neither there is
+    no honest project to file it under, and a silent "unknown" would hide the
+    checkpoint from the session that needs it, so it raises instead.
+
+    Same state file and result shape as `checkpoint_pi`. The dedup key is the
+    conversation id and the value the last `step_index`: agy appends steps, so
+    an unchanged last step means an unchanged conversation.
+    """
+    name = project or _project_key(cwd)
+    if not name:
+        raise AntigravityTranscriptError(
+            "an agy transcript records no working directory: pass the project "
+            "(the CLI's positional argument, or the hook payload's cwd)")
+    parsed = parse_antigravity_transcript(transcript_path)
+    if isinstance(cwd, str) and cwd:
+        parsed["cwd"] = cwd
+        parsed["project"] = _project_key(cwd)
+    state = _load_state()
+    key = f"antigravity::{parsed['session_id']}"
+    marker = parsed["last_step_index"]
+    result = {
+        "session_id": parsed["session_id"],
+        "session_file": parsed["transcript_file"],
+        "source": source,
+        "project": name,
+        "last_step_index": marker,
+        "written": None,
+        "reason": None,
+    }
+    # A transcript with no step_index at all has no marker; never call that
+    # "unchanged", or the first run (state.get -> None) would match it.
+    if not force and marker is not None and state.get(key) == marker:
+        result["reason"] = "no new steps since last checkpoint"
+        return result
+    if not _worth_checkpointing(parsed):
+        result["reason"] = "no completed exchange yet"
+        return result
+    body = render_checkpoint(parsed, source=source, project=name)
+    result["written"] = _vault.write_checkpoint(name, body)
+    state[key] = marker
     _save_state(state)
     return result

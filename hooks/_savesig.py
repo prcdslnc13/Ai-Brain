@@ -158,3 +158,25 @@ GATE_BLOCK_REASON = (
     "commitment to the user ('actually, I'll hold off on saving until…') "
     "before ending the turn."
 )
+
+# Antigravity CLI (`agy`) wording. The model there reaches the Brain through the
+# plugin's MCP server (tools `brain_save` / `brain_checkpoint`), not a `brain`
+# CLI or a global CLAUDE.md, so the Claude texts above would name tools it does
+# not have. Same detection (the regexes above), different words; kept here so
+# every nudge and gate text lives in one file.
+AGY_NUDGE_TEXT = (
+    "Brain nudge: the user's last message contained a potential save-signal "
+    "(preference, correction, durable rule, deadline, or external reference). "
+    "Save it now if the content fits one of the four memory types "
+    "(user / feedback / project / reference) — call the brain_save tool. "
+    "If it does not fit, ignore this nudge."
+)
+
+AGY_GATE_REASON = (
+    "You told the user you would save or checkpoint something to the Brain, "
+    "but no brain save happened this turn (no successful brain_save or "
+    "brain_checkpoint tool call). Say = do: a stated commitment must be "
+    "fulfilled in the same turn. Either call brain_save / brain_checkpoint now, "
+    "OR explicitly recant/defer the commitment to the user ('actually, I'll "
+    "hold off on saving until…') before ending the turn."
+)

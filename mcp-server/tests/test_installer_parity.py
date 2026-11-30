@@ -619,3 +619,56 @@ def test_a_failed_mcp_registration_exits_nonzero():
     src = read("brain-setup.py")
     tail = src[src.index("if settings_failures:\n        sys.exit(1)"):]
     assert "sys.exit(5)" in tail and "if failures:" in tail
+
+
+# ------------------------------------------------------- the Antigravity plugin
+
+def test_antigravity_hook_templates_cover_the_same_events():
+    """The plugin's POSIX and Windows hooks.json differ only in command form."""
+    posix = json.loads(read("templates/antigravity/hooks.json"))
+    win = json.loads(read("templates/antigravity/hooks.win.json"))
+    assert set(posix) == set(win) == {"ai-brain"}
+    p, w = posix["ai-brain"], win["ai-brain"]
+    assert set(p) == set(w), f"event drift: {set(p) ^ set(w)}"
+    for event in p:
+        assert [h["timeout"] for h in p[event]] == [h["timeout"] for h in w[event]], event
+        assert [shlex.split(h["command"])[-1].split("/")[-1].removesuffix(".py") for h in p[event]] == [
+            shlex.split(h["command"])[-1] for h in w[event]], event
+
+
+def test_antigravity_install_and_uninstall_share_one_implementation():
+    """Install writes the plugin and the allow rules through brain_settings_merge, and
+    uninstall removes them through the counterparts there; neither script spells an
+    allow rule or the sidecar name itself, so the two cannot disagree about what is
+    ours."""
+    setup, uninstall = read("brain-setup.py"), read("brain-uninstall.py")
+    for needle in ("render_antigravity_plugin(", "install_antigravity_plugin(",
+                   "merge_antigravity_settings("):
+        assert f"brain_settings_merge.{needle}" in setup, needle
+    for needle in ("remove_antigravity_plugin(", "prune_antigravity_settings("):
+        assert f"brain_settings_merge.{needle}" in uninstall, needle
+    for name, src in (("brain-setup.py", setup), ("brain-uninstall.py", uninstall)):
+        literals = _code_string_literals(src)
+        assert not [s for s in literals if "mcp(" in s], f"{name} spells an allow rule itself"
+        assert not [s for s in literals if ".managed-by-ai-brain" in s], (
+            f"{name} spells the sidecar name itself")
+
+
+def _code_string_literals(src: str) -> list:
+    """Every string literal in `src` except docstrings (which may describe the rule)."""
+    tree = ast.parse(src)
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                docstrings.add(id(body[0].value))
+    return [n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstrings]
+
+
+@pytest.mark.parametrize("script", ALL_INSTALLERS + ALL_UNINSTALLERS)
+def test_antigravity_overrides_exist_on_both_sides(script):
+    src = read(script)
+    for flag in ("--with-antigravity", "--antigravity-config-dir", "--antigravity-cli-dir"):
+        assert flag in src, f"{script} lacks {flag}"

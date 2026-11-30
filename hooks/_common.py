@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # brain_mcp is installed in the sibling mcp-server/.venv (non-editable). Hooks are launched
@@ -177,3 +177,90 @@ def _rotate_activity(activity: Path) -> None:
 
 def now_stamp() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+# ---- shared by hooks/ and antigravity/hooks/ ----------------------------------
+# Moved here unchanged from session_start.py and stop.py (2026-11-30) so the
+# Antigravity hooks reuse them instead of keeping copies; the original modules
+# re-import them under their old names.
+
+FATAL_VAULT_CODES = ("BRAIN_VAULT_UNSET", "BRAIN_VAULT_MISSING", "BRAIN_DIR_MISSING")
+
+
+def import_failure_banner(component: str, err: Exception) -> str:
+    """Synthetic banner for when brain_mcp itself fails to import. Without this the
+    user sees an empty session and assumes the Brain silently forgot things."""
+    return (
+        "## Brain Health\n"
+        "\n"
+        f"- **[ERROR]** `BRAIN_MCP_IMPORT_FAILED` — {component} import failed: "
+        f"{type(err).__name__}: {err}  \n"
+        "  *Re-run brain-setup.py to reinstall the Brain venv. "
+        "Brain tools will not work until this is fixed.*\n"
+    )
+
+
+def doctor_failure_banner(err: Exception) -> str:
+    """The doctor raised as a whole (its per-check isolation should make this rare).
+
+    Distinct from an import failure on purpose: the vault is reachable and the
+    bundle can still be built, so this banner is a warning on top of a full
+    preload, not a substitute for one (F4).
+    """
+    return (
+        "## Brain Health\n"
+        "\n"
+        f"- **[WARN]** `DOCTOR_FAILED` — health checks did not run: "
+        f"{type(err).__name__}: {err}  \n"
+        "  *The preload below is unaffected. Run `brain doctor` to see the traceback.*\n"
+    )
+
+
+TAIL_BLOCK = 64 * 1024
+
+
+def iter_lines_backwards(path: Path, block: int = TAIL_BLOCK):
+    """Yield the file's lines as bytes, last line first, reading in blocks
+    from the end so the cost of reaching the last turn is the size of that
+    turn, not of the session."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        # Fragments of the line still being assembled, latest-in-file first.
+        # They are joined once, when the newline that starts the line shows
+        # up; prepending each block to a growing buffer instead copied (and
+        # re-split) the whole line per block, which is quadratic: one 50 MB
+        # tool_result line took 6 s, past the hook's 5 s budget.
+        pending: list[bytes] = []
+        while pos > 0:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            data = f.read(step)
+            if b"\n" not in data:
+                pending.append(data)
+                continue
+            pieces = data.split(b"\n")
+            pending.append(pieces[-1])
+            yield b"".join(reversed(pending))
+            for line in reversed(pieces[1:-1]):
+                yield line
+            pending = [pieces[0]]
+        first = b"".join(reversed(pending))
+        if first:
+            yield first
+
+
+def parse_timestamp(value) -> float | None:
+    """Claude Code stamps every transcript entry with an ISO-8601 UTC time
+    (`2026-09-13T21:52:01.131Z`); agy stamps steps the same way to the second.
+    Epoch seconds, or None when absent/odd."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
