@@ -20,10 +20,16 @@ Reads BRAIN_VAULT from the environment, like everything else in this package.
                      [--all-sessions] [--list-sessions] [--force]
     brain checkpoint [project] --from-pi SESSION.jsonl [--source TAG] [--force]
         (project is inferred from the session's cwd when omitted)
+    brain checkpoint <project> --from-antigravity TRANSCRIPT.jsonl [--source TAG]
+                     [--force] [--json]
+        (project is required: an agy transcript records no cwd)
     brain stats
     brain reindex [--json]
     brain doctor [--project P] [--cwd DIR] [--json] [--quiet]
         (--cwd is refused on the agent surface)
+
+On the agent surface (BRAIN_AGENT_SURFACE=1) --file, --from-cherryd, --from-pi,
+--from-antigravity and doctor --cwd are all refused; see RESTRICTED_OPTIONS.
 """
 
 from __future__ import annotations
@@ -72,6 +78,7 @@ RESTRICTED_OPTIONS = {
     "file": "--file/-f",
     "from_cherryd": "--from-cherryd",
     "from_pi": "--from-pi",
+    "from_antigravity": "--from-antigravity",
     "cwd": "--cwd",
 }
 
@@ -173,12 +180,18 @@ def _cmd_forget(args: argparse.Namespace) -> int:
 
 
 def _cmd_checkpoint(args: argparse.Namespace) -> int:
-    if args.from_cherryd and args.from_pi:
-        raise SystemExit("error: --from-cherryd and --from-pi are mutually exclusive")
+    sources = [flag for flag, value in (("--from-cherryd", args.from_cherryd),
+                                        ("--from-pi", args.from_pi),
+                                        ("--from-antigravity", args.from_antigravity))
+               if value]
+    if len(sources) > 1:
+        raise SystemExit(f"error: {' and '.join(sources)} are mutually exclusive")
     if args.from_cherryd:
         return _cmd_checkpoint_cherryd(args)
     if args.from_pi:
         return _cmd_checkpoint_pi(args)
+    if args.from_antigravity:
+        return _cmd_checkpoint_antigravity(args)
     if not args.project:
         raise SystemExit("error: checkpoint needs a project (or --from-cherryd DB)")
     summary = _read_body(args, args.summary)
@@ -256,6 +269,42 @@ def _cmd_checkpoint_pi(args: argparse.Namespace) -> int:
         return 0
     if result["written"]:
         print(f"checkpoint: {result['written']}  (pi session "
+              f"{result['session_id']}, project {result['project']})")
+    else:
+        print(f"skipped: {result['reason']}")
+    return 0
+
+
+def _cmd_checkpoint_antigravity(args: argparse.Namespace) -> int:
+    """Checkpoint straight out of an Antigravity CLI (agy) transcript.
+
+    agy has no compaction or session-end event, so its Stop hook calls the
+    same `transcript.checkpoint_antigravity` on a cadence; this is the operator
+    and timer path to it. The transcript records no cwd, so the project is
+    required here rather than inferred.
+    """
+    from . import transcript
+
+    if not args.project:
+        raise SystemExit(
+            "error: --from-antigravity needs the project as the positional argument "
+            "(an agy transcript records no working directory), e.g.\n"
+            "       brain checkpoint MyProject --from-antigravity TRANSCRIPT")
+    try:
+        result = transcript.checkpoint_antigravity(
+            Path(args.from_antigravity),
+            project=args.project,
+            source=args.source or "antigravity",
+            force=args.force,
+        )
+    except transcript.AntigravityTranscriptError as e:
+        raise SystemExit(f"error: {e}")
+
+    if args.json:
+        print(json.dumps(result, default=str))
+        return 0
+    if result["written"]:
+        print(f"checkpoint: {result['written']}  (agy conversation "
               f"{result['session_id']}, project {result['project']})")
     else:
         print(f"skipped: {result['reason']}")
@@ -374,7 +423,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("checkpoint", help="write a session checkpoint")
     p.add_argument("project", nargs="?",
                    help="project directory basename (inferred from the session cwd "
-                        "when --from-cherryd is used)")
+                        "with --from-cherryd / --from-pi; required with "
+                        "--from-antigravity)")
     p.add_argument("--summary", "-s", help="checkpoint body; omit to read stdin")
     p.add_argument("--file", "-f", help="read the summary from a file")
     p.add_argument("--from-cherryd", metavar="DB",
@@ -383,9 +433,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-pi", metavar="SESSION",
                    help="build the checkpoint from a pi session JSONL (or a "
                         "directory, whose newest session is used) instead of stdin")
+    p.add_argument("--from-antigravity", metavar="TRANSCRIPT",
+                   help="build the checkpoint from an Antigravity CLI (agy) "
+                        "transcript_full.jsonl instead of stdin; needs the project")
     p.add_argument("--source", metavar="TAG",
                    help="label for the checkpoint header, e.g. pi:compact "
-                        "(--from-pi only; default 'pi')")
+                        "(--from-pi / --from-antigravity; default 'pi' / "
+                        "'antigravity')")
     p.add_argument("--session", type=int,
                    help="cherryd session id; default is the most recently active")
     p.add_argument("--all-sessions", action="store_true",

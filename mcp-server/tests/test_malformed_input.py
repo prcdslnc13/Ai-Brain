@@ -155,6 +155,36 @@ def _check_cherryd(r: dict) -> None:
     assert r["project"] == "proj"
 
 
+# --------------------------------------------------------------- antigravity
+
+def _parse_antigravity(tmp_path: Path) -> dict:
+    good = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+         "content": "<USER_REQUEST>\nagy question\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt\n"
+                    "</ADDITIONAL_METADATA>"},
+        {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE",
+         "content": "<SYSTEM_MESSAGE>\npreload\n</SYSTEM_MESSAGE>"},
+        {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": None, "tool_calls": [
+             "not a dict", {"name": ["unhashable"]}, {"name": "call_mcp_tool", "args": "s"},
+             {"name": "call_mcp_tool", "args": {"ServerName": "ai-brain_brain",
+                                                "ToolName": "brain_save"}}]},
+        {"step_index": "3", "source": "MODEL", "type": "PLANNER_RESPONSE", "content": 5},
+        {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "agy answer", "tool_calls": "not a list"},
+    ]
+    p = tmp_path / "transcript_full.jsonl"
+    p.write_bytes(_interleave(good))
+    return transcript.parse_antigravity_transcript(p)
+
+
+def _check_antigravity(r: dict) -> None:
+    assert r["user_msgs"] == ["agy question"]
+    assert r["assistant_msgs"] == ["agy answer"]
+    assert r["tool_calls"] == ["?", "?", "call_mcp_tool", "brain_save"]
+    assert r["last_step_index"] == 4
+
+
 # --------------------------------------------------------------------- stop
 
 def _parse_stop(tmp_path: Path):
@@ -188,6 +218,7 @@ def _check_stop(r) -> None:
 ENTRY_POINTS = {
     "claude-transcript": (_parse_claude, _check_claude),
     "pi-session": (_parse_pi, _check_pi),
+    "antigravity-transcript": (_parse_antigravity, _check_antigravity),
     "cherryd-session": (_parse_cherryd, _check_cherryd),
     "stop-analysis": (_parse_stop, _check_stop),
 }
@@ -203,7 +234,8 @@ def test_every_parser_survives_hostile_lines_and_keeps_the_good_records(
 def test_the_invariant_covers_every_reader_in_transcript() -> None:
     """A new `parse_*` reader must be added to ENTRY_POINTS, not skipped."""
     readers = {n for n in dir(transcript) if n.startswith("parse_")}
-    assert readers == {"parse_claude_transcript", "parse_pi_session", "parse_cherryd_session"}
+    assert readers == {"parse_claude_transcript", "parse_pi_session", "parse_cherryd_session",
+                       "parse_antigravity_transcript"}
 
 
 # ---------------------------------------------------- state loader, bad db

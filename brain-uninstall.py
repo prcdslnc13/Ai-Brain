@@ -18,7 +18,12 @@ WHAT THIS TOUCHES
     - removes the generated launchers: <config>/brain-agent.py (every platform),
       <config>/brain-launch.cmd and the legacy <config>/brain.cmd (Windows) --
       each only when it says a Brain installer generated it
-    - removes <repo>/mcp-server/.venv
+    - with --with-antigravity: removes the files brain-setup.py wrote into
+      <antigravity config>/plugins/ai-brain/ ONLY if its .managed-by-ai-brain.json
+      sidecar is there (and the directory once nothing else is left in it), and
+      removes exactly the mcp(ai-brain_brain/...) allow rules setup adds to
+      <antigravity cli>/settings.json
+    - removes <repo>/mcp-server/.venv, unless a remaining install still uses it
 
 WHAT THIS DOES NOT TOUCH
     - the vault (Brain/user, feedback, projects, sessions, activity.md, index)
@@ -349,15 +354,43 @@ def _candidate_config_dirs() -> list[Path]:
     return list(seen.values())
 
 
-def _venv_still_referenced(uninstalled: list[Path]) -> Path | None:
+def default_antigravity_config_dir() -> Path:
+    return Path.home() / ".gemini" / "config"
+
+
+def default_antigravity_cli_dir() -> Path:
+    return Path.home() / ".gemini" / "antigravity-cli"
+
+
+def _candidate_plugin_dirs(extra: list[Path] = ()) -> list[Path]:
+    """Antigravity plugin dirs that might run the venv: the default location, any
+    setup recorded, and the one this run was pointed at."""
+    seen: dict[str, Path] = {}
+    for cand in [brain_settings_merge.antigravity_plugin_dir(default_antigravity_config_dir()),
+                 *brain_settings_merge.recorded_installs(REPO_DIR, "antigravity_plugins"),
+                 *extra]:
+        try:
+            key = str(cand.resolve())
+        except OSError:
+            key = str(cand)
+        seen.setdefault(key, cand)
+    return list(seen.values())
+
+
+def _venv_still_referenced(uninstalled: list[Path], extra_plugin_dirs: list[Path] = ()) -> Path | None:
     """Return the first candidate config dir (not in `uninstalled`) whose settings.json,
     CLAUDE.md, skill or brain-launch.cmd still references the venv directory. The
     venv is shared across config dirs — we must not remove it out from under a
     sibling install. Both slash directions: the rendered token is forward-slashed.
+    An Antigravity plugin dir counts too: its mcp_config.json runs the venv python.
     """
     venv_variants = {str(VENV_DIR), str(VENV_DIR).replace("\\", "/")}
     uninstalled_resolved = {p.resolve() for p in uninstalled}
-    for cand in _candidate_config_dirs():
+    candidates = [(c, ("settings.json", "CLAUDE.md", "skills/brain/SKILL.md", "brain-launch.cmd"))
+                  for c in _candidate_config_dirs()]
+    candidates += [(p, ("mcp_config.json", "hooks.json", "brain-launch.cmd"))
+                   for p in _candidate_plugin_dirs(list(extra_plugin_dirs))]
+    for cand, names in candidates:
         if not cand.is_dir():
             continue
         try:
@@ -365,12 +398,7 @@ def _venv_still_referenced(uninstalled: list[Path]) -> Path | None:
                 continue
         except OSError:
             pass
-        for probe in (
-            cand / "settings.json",
-            cand / "CLAUDE.md",
-            cand / "skills" / "brain" / "SKILL.md",
-            cand / "brain-launch.cmd",
-        ):
+        for probe in (cand / n for n in names):
             if not probe.exists():
                 continue
             try:
@@ -382,11 +410,11 @@ def _venv_still_referenced(uninstalled: list[Path]) -> Path | None:
     return None
 
 
-def remove_venv(uninstalled: list[Path]) -> None:
+def remove_venv(uninstalled: list[Path], extra_plugin_dirs: list[Path] = ()) -> None:
     if not VENV_DIR.exists():
         info(f"       (not present at {VENV_DIR})")
         return
-    still_used = _venv_still_referenced(uninstalled)
+    still_used = _venv_still_referenced(uninstalled, extra_plugin_dirs)
     if still_used is not None:
         info(f"       (still referenced by {still_used} — leaving in place)")
         info(f"       Re-run with --claude-dir {still_used} to remove it too.")
@@ -401,6 +429,55 @@ def remove_venv(uninstalled: list[Path]) -> None:
         info(f"       [warn] {VENV_DIR} is still present — close anything using it and remove it by hand.")
         return
     info(f"       ✓ removed {VENV_DIR}")
+
+
+def remove_antigravity_plugin(plugin_dir: Path) -> bool:
+    """Remove the ai-brain plugin files setup wrote. True when nothing of ours is left."""
+    report = brain_settings_merge.remove_antigravity_plugin(plugin_dir)
+    status = report["status"]
+    if status == "absent":
+        info("       (not present)")
+        return True
+    if status == "unmarked":
+        info(f"       [warn] {plugin_dir} has no {brain_settings_merge.ANTIGRAVITY_SIDECAR} — "
+             f"not a plugin brain-setup.py wrote; leaving it in place.")
+        return False
+    if status == "removed":
+        info(f"       ✓ removed {plugin_dir}")
+    else:
+        info(f"       ✓ removed {len(report['removed'])} file(s); left {plugin_dir} in place, "
+             f"it holds files that are not ours: {', '.join(report['left'])}")
+    return True
+
+
+def prune_antigravity_settings(cli_dir: Path) -> None:
+    """Remove exactly the allow rules setup adds; an unparseable file is left as found."""
+    settings_path = cli_dir / "settings.json"
+    if not settings_path.exists():
+        info("       (no settings.json — nothing to prune)")
+        return
+    try:
+        report = brain_settings_merge.prune_antigravity_settings(settings_path)
+    except (brain_settings_merge.SettingsError, OSError) as exc:
+        info(f"       (leaving settings.json alone: {exc})")
+        return
+    word = "rule" if report["removed"] == 1 else "rules"
+    info(f"       ✓ removed {report['removed']} Brain allow {word}")
+    if report["backup"]:
+        info(f"       backup of previous settings.json: {report['backup']}")
+
+
+def uninstall_antigravity(config_dir: Path, cli_dir: Path) -> Path:
+    """Reverse `brain-setup.py --with-antigravity`. Returns the plugin dir it handled."""
+    plugin_dir = brain_settings_merge.antigravity_plugin_dir(config_dir)
+    info("")
+    info(f"━━━ uninstalling the Antigravity plugin from {plugin_dir} ━━━")
+    step(1, 2, f"removing {plugin_dir}")
+    if remove_antigravity_plugin(plugin_dir):
+        brain_settings_merge.forget_installs(REPO_DIR, [plugin_dir], key="antigravity_plugins")
+    step(2, 2, f"pruning Brain allow rules from {cli_dir / 'settings.json'}")
+    prune_antigravity_settings(cli_dir)
+    return plugin_dir
 
 
 # ---------- orchestration ----------
@@ -440,7 +517,20 @@ def main() -> None:
                         help="Claude config dir to uninstall from. May be repeated.")
     parser.add_argument("--non-interactive", action="store_true",
                         help="fail rather than prompt for missing values; for scripted use.")
+    parser.add_argument("--with-antigravity", action="store_true",
+                        help="also remove the ai-brain Antigravity plugin and its allow rules. "
+                             "With --non-interactive, --claude-dir becomes optional.")
+    parser.add_argument("--antigravity-config-dir",
+                        help="Antigravity customization root (default ~/.gemini/config).")
+    parser.add_argument("--antigravity-cli-dir",
+                        help="Antigravity CLI dir holding settings.json (default ~/.gemini/antigravity-cli).")
     args = parser.parse_args()
+    if (args.antigravity_config_dir or args.antigravity_cli_dir) and not args.with_antigravity:
+        die("--antigravity-config-dir and --antigravity-cli-dir need --with-antigravity")
+    agy_config_dir = (Path(clean_path(args.antigravity_config_dir)).expanduser().resolve()
+                      if args.antigravity_config_dir else default_antigravity_config_dir())
+    agy_cli_dir = (Path(clean_path(args.antigravity_cli_dir)).expanduser().resolve()
+                   if args.antigravity_cli_dir else default_antigravity_cli_dir())
 
     info("Brain uninstall")
     info(f"  repo: {REPO_DIR}")
@@ -453,20 +543,24 @@ def main() -> None:
                 warn(f"{p} does not exist — skipping")
                 continue
             claude_dirs.append(p)
+    elif args.non_interactive and args.with_antigravity:
+        claude_dirs = []  # an Antigravity-only uninstall
     elif args.non_interactive:
         die("--claude-dir is required in non-interactive mode")
     else:
         claude_dirs = prompt_claude_dirs(discover_claude_dirs())
 
-    if not claude_dirs:
+    if not claude_dirs and not args.with_antigravity:
         info("")
         info("Nothing to do for any config dir. Removing shared venv only.")
-    else:
+    elif claude_dirs:
         info("  targets: " + ", ".join(str(c) for c in claude_dirs))
 
     for cd in claude_dirs:
         uninstall_one(cd)
     brain_settings_merge.forget_installs(REPO_DIR, claude_dirs)
+    if args.with_antigravity:
+        uninstall_antigravity(agy_config_dir, agy_cli_dir)
 
     # Final shared step — venv lives in the repo, not per-config-dir, so it's
     # removed once after all config dirs are processed.
@@ -474,7 +568,9 @@ def main() -> None:
     info("━━━ shared cleanup ━━━")
     total = 1
     step(1, total, "removing mcp-server/.venv")
-    remove_venv(claude_dirs)
+    # The plugin dir this run was pointed at is probed too (an override location is
+    # not otherwise a candidate); if its removal was refused it still runs the venv.
+    remove_venv(claude_dirs, extra_plugin_dirs=[brain_settings_merge.antigravity_plugin_dir(agy_config_dir)])
 
     info("")
     info("✓ Brain uninstalled.")

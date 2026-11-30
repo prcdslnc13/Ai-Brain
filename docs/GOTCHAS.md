@@ -1444,3 +1444,95 @@ return what parsing that text returns; reset per call, so never stale; per threa
 19 ms. `test_preload_golden.py` holds hashes of the bundle and every rendered part under
 every opt-out combination, generated before the change, and bounds parses per block.
 Callers must not mutate the mapping `_split_caller_frontmatter` returns.
+
+### An agy `SYSTEM_MESSAGE` step is never a user turn, and an MCP call is named by its `ToolName` (2026-11-30, Antigravity M1)
+
+The Antigravity CLI (`agy` 1.5.20) writes `transcript_full.jsonl`, one step per line. What a
+hook injects (the Brain preload, each Stop-hook `reason`) arrives as a `SYSTEM_MESSAGE` step
+with source `SYSTEM_SDK` or `SYSTEM`, wrapped in "The following is a <SYSTEM_MESSAGE> not
+actually sent by the user". In the M0 probe a gate that fired ten times left ten such steps
+after one user request. Counting them as user turns would make every gated checkpoint quote
+the Brain's own gate text as "what the user asked for", and the next session's preload would
+read it back as the user's words. `parse_antigravity_transcript` therefore takes user turns
+only from `USER_INPUT` steps, and only the text inside `<USER_REQUEST>`: agy appends its own
+`<ADDITIONAL_METADATA>` (local time) and `<USER_SETTINGS_CHANGE>` blocks after it.
+
+agy records every MCP call as `{"name": "call_mcp_tool", "args": {"ServerName":
+"ai-brain_brain", "ToolName": "brain_save", ...}}`, so a histogram or save check on `name`
+sees only `call_mcp_tool`. `transcript.antigravity_tool_name` is the one place that reads
+`ToolName`; the hooks import it and `is_brain_save_call` rather than re-reading `args`. A call
+appears in the transcript even when permissions deny it (the following `GENERIC` step has
+status `ERROR`), so a tool call alone does not prove a save landed; the MCP server's save event
+does. The transcript has no cwd, so `checkpoint_antigravity` takes the project from its caller
+(`project=` or the hook payload's `cwd=`) and raises rather than file under `unknown`; its dedup
+key is `antigravity::<conversationId>` with the last `step_index` as the value, and the id is
+the `brain/<conversationId>/` directory of agy's path. `--from-antigravity` is in
+`cli.RESTRICTED_OPTIONS`, like `--from-pi`.
+
+### The Antigravity plugin is claimed by a sidecar, refused when unmarked, and its allow rules are exact strings (2026-11-30, Antigravity M2)
+
+`brain-setup.py --with-antigravity` writes `<antigravity config>/plugins/ai-brain/` and adds
+`mcp(ai-brain_brain/brain_<tool>)` rules to `<antigravity cli>/settings.json`. Three choices
+look odd and are deliberate. **The JSON files cannot carry `MANAGED_MARKER`, so the
+directory is claimed by `.managed-by-ai-brain.json`**, written first so an interrupted install
+is recognised and completed next run. **An existing unmarked `ai-brain` directory is refused,
+not backed up**: a renamed copy would sit in `plugins/` and be discovered as a second plugin
+named `ai-brain`, and Antigravity silently drops one of two same-named plugins. Uninstall
+deletes only `ANTIGRAVITY_MANAGED_FILES` (Markdown and the launcher must still carry their own
+marker), then the directory if nothing else is in it. **`is_antigravity_brain_rule` matches
+exact strings**, unlike `is_brain_permission_rule`: every rule ever written is known
+(`antigravity_tools()` plus `ANTIGRAVITY_RETIRED_TOOLS`), and a user's own approval of
+another tool on our server, `brain_session_start` from a prompt, stays theirs. The tools are
+`AGENT_SUBCOMMANDS` mapped to `brain_*`, derived, never redeclared; a test checks each exists
+in `server.list_tools()`. The merge appends missing rules and never moves the user's.
+
+Windows: Antigravity runs a hook through `cmd /c`, not Git Bash, so the POSIX `VAR=value`
+prefix cannot work and `%` in a path is live even inside quotes. The plugin gets its own
+`brain-launch.cmd` from `write_windows_launch_cmd(..., hooks_dir=antigravity/hooks)` (same
+body, OEM encoding, marker), and `validate_cmd_exe_path` also rejects `%`. `hooks.json` is
+written only once all three `antigravity/hooks/*.py` exist (a missing script fails on every
+model call, since `PreInvocation` fires before each one), and is removed again if they go.
+The venv probe in `brain-uninstall.py` checks plugin dirs too: the plugin's
+`mcp_config.json` runs the shared venv. `.brain-installs.json` holds both lists, and
+rewriting one keeps the other.
+
+### The agy hooks always print one JSON object and exit 0, gate only on `executionNum == 0`, and cap each injected part in UTF-8 bytes (2026-11-30, Antigravity M3)
+
+`antigravity/hooks/` holds `session_start.py`, `pre_invocation.py` and `stop.py`, thin adapters
+over `hooks/_common.py` and `hooks/_savesig.py` (found relative to `_agy.py`, never from the
+vault path). agy runs hooks synchronously and expects exactly one JSON object on stdout, so
+every script goes through `_agy.run()`: stdin that is empty, not JSON or not an object reads
+as `{}`, every exception is caught, `{}` is printed, exit is 0.
+`test_antigravity_hooks.py` runs each script (globbed) against eleven hostile inputs.
+
+**The loop guard is `executionNum`, not `continuationActive`.** agy's docs say to check
+`continuationActive`; in the M0 probe it stayed `false` on every Stop while `executionNum`
+counted 0 to 10 and the CLI gave up forcing after 10. So the gate continues only when
+`executionNum` is the integer 0 and `continuationActive` is not true; a missing or
+non-integer `executionNum` never blocks. Only `terminationReason == NO_TOOL_CALL` gates.
+
+**A save is a save event or an undenied call.** The turn starts at the last `USER_INPUT`
+step. `count_save_events` is asked with `session_id=None`: agy's MCP server records events
+with no session, and an agy started from a Claude Code shell inherits that session's
+`CLAUDE_CODE_SESSION_ID`, which never matches the conversation id, so a session filter could
+only cause false blocks. A `brain_save` call counts only when its result step (calls and
+results appear in order, one result per call) is not `ERROR`; a denied call is not a save.
+
+**Parts are capped in bytes.** agy cuts each system message at about 49 KB, and each
+`injectSteps` entry has its own cap. `render_parts` measures characters, which is a
+quarter of the bytes for emoji, so `render_byte_capped` re-renders with a smaller character
+cap until every part is ≤ 40,000 bytes (10,000 characters is the floor that always fits).
+It also steps the cap down when `render_parts` evicted items into the "Saved but not loaded"
+catalogue while parts were left over: `render_parts` puts the catalogue on the last part it
+filled and evicts that part's trailing items rather than opening a new part. On a
+non-ASCII test vault that dropped 8 of 36 items to names only.
+
+**The Stop hook is the only checkpoint source.** agy has no compaction or session-end event.
+Every `BRAIN_AGY_CHECKPOINT_EVERY` user turns (default 3, pi's cadence; 0 disables), on a
+normal end and never on a Stop that returned `continue`, it calls
+`checkpoint_antigravity(..., source="antigravity:stop")`. The turns are counted from the
+transcript: `USER_INPUT` steps after the `step_index` that `checkpoint_antigravity` stored in
+`harness-checkpoints.json`. That makes it stateless on the hook's side, survives cancelled
+turns, and an unchanged conversation writes nothing. Each checkpoint is a new timestamped
+file, as pi's cadence checkpoints are. A conversation shorter than the cadence is never
+checkpointed, since there is no exit event to catch the tail.

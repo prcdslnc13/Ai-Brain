@@ -49,3 +49,9 @@ changing anything a rule guards.
   install tightens older ones with `tighten_backups`. Every path substituted into a generated
   command goes through `validate_command_path` (no `$`, backtick, `"`, control characters;
   no `\` on POSIX, no `!` on Windows). Uninstall never validates.
+- **The Antigravity plugin is claimed by a sidecar, refused when unmarked, and its allow rules
+  are exact strings.** `.managed-by-ai-brain.json` claims `plugins/ai-brain/`; an unmarked dir
+  of that name is refused, never backed up beside itself; `render_antigravity_plugin` goes
+  through `render_json_template` (so `validate_command_path`), plus `validate_cmd_exe_path` for
+  the Windows launcher (`cmd /c` expands `%`); the pre-approved tools are `AGENT_SUBCOMMANDS`
+  mapped to `brain_*`, derived; `is_antigravity_brain_rule` knows retired tools by name.

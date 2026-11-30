@@ -75,12 +75,14 @@ RESTRICTED_INVOCATIONS = [
     ["checkpoint", "Ai-Brain", "-f", "SECRET"],
     ["checkpoint", "Ai-Brain", "--from-pi", "SECRET"],
     ["checkpoint", "--from-cherryd", "SECRET"],
+    ["checkpoint", "Ai-Brain", "--from-antigravity", "SECRET"],
     # Alternate orderings and smuggling shapes: the gate reads the parsed namespace,
     # never the raw argv, so none of these can slip past by rearrangement.
     ["save", "--file", "SECRET", "user", "notes"],
     ["save", "--project", "Ai-Brain", "--file", "SECRET", "project", "notes"],
     ["checkpoint", "--source", "pi:compact", "--from-pi", "SECRET", "Ai-Brain"],
     ["save", "user", "notes", "--file=SECRET"],
+    ["checkpoint", "--source", "antigravity", "--from-antigravity=SECRET", "Ai-Brain"],
     # Not a file read but the same class: `doctor --cwd` runs git in the directory it
     # names, and a repo's own config can make git execute commands (2026-11-30, S1).
     ["doctor", "--project", "Ai-Brain", "--cwd", "SECRET"],

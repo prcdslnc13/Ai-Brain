@@ -1,0 +1,25 @@
+{
+  "ai-brain": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "BRAIN_VAULT=\"__BRAIN_VAULT__\" \"__BRAIN_PYTHON__\" \"__BRAIN_HOOKS__/session_start.py\"",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "BRAIN_VAULT=\"__BRAIN_VAULT__\" \"__BRAIN_PYTHON__\" \"__BRAIN_HOOKS__/pre_invocation.py\"",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "BRAIN_VAULT=\"__BRAIN_VAULT__\" \"__BRAIN_PYTHON__\" \"__BRAIN_HOOKS__/stop.py\"",
+        "timeout": 10
+      }
+    ]
+  }
+}

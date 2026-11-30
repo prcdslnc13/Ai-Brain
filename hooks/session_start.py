@@ -22,38 +22,17 @@ from __future__ import annotations
 import argparse
 import sys
 
-from _common import emit, project_basename, project_dir, read_payload
-
-FATAL_VAULT_CODES = ("BRAIN_VAULT_UNSET", "BRAIN_VAULT_MISSING", "BRAIN_DIR_MISSING")
-
-
-def _import_failure_banner(component: str, err: Exception) -> str:
-    """Synthetic banner for when brain_mcp itself fails to import. Without this the
-    user sees an empty session and assumes the Brain silently forgot things."""
-    return (
-        "## Brain Health\n"
-        "\n"
-        f"- **[ERROR]** `BRAIN_MCP_IMPORT_FAILED` — {component} import failed: "
-        f"{type(err).__name__}: {err}  \n"
-        "  *Re-run brain-setup.py to reinstall the Brain venv. "
-        "Brain tools will not work until this is fixed.*\n"
-    )
-
-
-def _doctor_failure_banner(err: Exception) -> str:
-    """The doctor raised as a whole (its per-check isolation should make this rare).
-
-    Distinct from an import failure on purpose: the vault is reachable and the
-    bundle can still be built, so this banner is a warning on top of a full
-    preload, not a substitute for one (F4).
-    """
-    return (
-        "## Brain Health\n"
-        "\n"
-        f"- **[WARN]** `DOCTOR_FAILED` — health checks did not run: "
-        f"{type(err).__name__}: {err}  \n"
-        "  *The preload below is unaffected. Run `brain doctor` to see the traceback.*\n"
-    )
+from _common import (
+    FATAL_VAULT_CODES,
+    emit,
+    project_basename,
+    project_dir,
+    read_payload,
+)
+# The banners live in _common so antigravity/hooks/session_start.py renders the
+# same ones; the underscore names stay importable from here.
+from _common import doctor_failure_banner as _doctor_failure_banner
+from _common import import_failure_banner as _import_failure_banner
 
 
 def _emit(context: str) -> None:

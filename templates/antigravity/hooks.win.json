@@ -1,0 +1,25 @@
+{
+  "ai-brain": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"__BRAIN_LAUNCH__\" session_start",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"__BRAIN_LAUNCH__\" pre_invocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"__BRAIN_LAUNCH__\" stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

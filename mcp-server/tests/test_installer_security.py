@@ -26,6 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ["brain_settings_merge.py", "brain-setup.py", "brain-uninstall.py"]
 TEMPLATES = [REPO_ROOT / "templates" / "settings.hooks.json",
              REPO_ROOT / "templates" / "settings.hooks.win.json"]
+# Every JSON template an installer substitutes paths into, including the Antigravity
+# plugin's: they share `render_json_template`, and so this invariant.
+TEMPLATES += sorted((REPO_ROOT / "templates" / "antigravity").glob("*.json"))
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes and sh")
 
@@ -185,18 +188,26 @@ def test_every_hook_template_placeholder_is_validated_before_substitution():
                          f"render_hooks_template a validated parameter and list it in HOOK_KWARG")
     safe = {kw: "/ok/path" for kw in HOOK_KWARG.values()}
     for ph in sorted(placeholders):
-        template = next(t for t in TEMPLATES if ph in t.read_text(encoding="utf-8"))
-        text = template.read_text(encoding="utf-8")
-        for evil in ("/x/$(touch y)", "/x/`id`", '/x/a"b'):
-            with pytest.raises(sm.UnsafePathError):
-                sm.render_hooks_template(text, **{**safe, HOOK_KWARG[ph]: evil})
+        for template in (t for t in TEMPLATES if ph in t.read_text(encoding="utf-8")):
+            text = template.read_text(encoding="utf-8")
+            for evil in ("/x/$(touch y)", "/x/`id`", '/x/a"b'):
+                with pytest.raises(sm.UnsafePathError):
+                    sm.render_json_template(text, **{**safe, HOOK_KWARG[ph]: evil})
+
+
+def test_the_security_invariant_covers_the_antigravity_templates():
+    names = {t.name for t in TEMPLATES}
+    assert {"hooks.json", "hooks.win.json", "mcp_config.json"} <= names
 
 
 def test_render_substitutes_only_through_validated_values():
     src = (REPO_ROOT / "brain_settings_merge.py").read_text(encoding="utf-8")
-    fn = next(n for n in ast.walk(ast.parse(src))
-              if isinstance(n, ast.FunctionDef) and n.name == "render_hooks_template")
-    assert "validate_command_path" in ast.unparse(fn)
+    fns = {n.name: n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)}
+    assert "validate_command_path" in ast.unparse(fns["render_json_template"])
+    # every renderer substitutes through it, never on its own
+    for name in ("render_hooks_template", "render_antigravity_plugin"):
+        body = ast.unparse(fns[name])
+        assert "render_json_template" in body and ".replace(" not in body, name
 
 
 @pytest.fixture

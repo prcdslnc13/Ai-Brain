@@ -1,0 +1,6 @@
+{
+  "name": "ai-brain",
+  "displayName": "Ai-Brain",
+  "version": "1.0.0",
+  "description": "Persistent cross-machine memory (the Brain): preloads your saved preferences, feedback and project context at session start, and provides the brain_* tools to recall, save and checkpoint memories in your Obsidian vault."
+}
