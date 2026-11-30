@@ -682,7 +682,7 @@ def _indexable(root: Path) -> dict[str, float]:
             mtime = p.stat().st_mtime
         except OSError:
             continue
-        if cutoff is not None and mtime < cutoff and vault.is_session_path(p):
+        if cutoff is not None and mtime < cutoff and vault.is_session_path(p, root):
             continue
         out[_index_key(p, root)] = mtime
     return out
@@ -1177,7 +1177,7 @@ class EmbedIndex:
                     if rebuilding and prior is not None and prior[1] != recipe:
                         stale_row = True
                     if stale_row:
-                        if foreground and vault.is_session_path(_key_path(key, root)):
+                        if foreground and vault.is_session_path(_key_path(key, root), root):
                             continue
                         pending.append((key, mtime))
 
@@ -1186,7 +1186,7 @@ class EmbedIndex:
                 # dropped every checkpoint above), where it still matters: an
                 # interrupted reindex should have finished the memories first.
                 pending.sort(
-                    key=lambda pm: (vault.is_session_path(_key_path(pm[0], root)), -pm[1])
+                    key=lambda pm: (vault.is_session_path(_key_path(pm[0], root), root), -pm[1])
                 )
 
                 done = 0
@@ -1382,7 +1382,7 @@ class EmbedIndex:
                     skipped += 1
                     continue
                 p = _key_path(row_key, root)
-                if project_filter and not vault.path_in_project(p, project_filter):
+                if project_filter and not vault.path_in_project(p, project_filter, root):
                     continue
                 paths.append(str(p))
                 vectors.append(_blob_to_vec(blob))

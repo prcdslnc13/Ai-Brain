@@ -76,7 +76,14 @@ changing anything a rule guards.
   anything not a UTF-8 mapping; sort keys and `max()` use `vault.safe_mtime` (a test fails on
   `key=lambda p: p.stat()` on the preload path); the hook separates an import failure from
   `DOCTOR_FAILED`; `search_memories` catches `(OSError, ValueError)` per file.
+- **`doctor.check()` reads each file once per run through a per-run `_RunCache`**, never a
+  module-level cache; checks read via the cache, not `read_text()` (`test_doctor_run_cache.py`
+  counts reads and diffs findings against a golden). Vault functions keep their own reads.
 - **Pinned preload items are clipped** to `vault.pinned_max_chars()`
   (`BRAIN_PRELOAD_PINNED_MAX_CHARS`); the never-empty guard counts elastic items only;
   `latest_checkpoint()` skips 0-byte files; budget knobs are clamped finite by
   `_budget_kb_from_env`.
+- **The preload parses each frontmatter block once per call.** `_FRONTMATTER_MEMO` (a
+  ContextVar keyed by YAML text) lives only inside `collect_preload_candidates`; never make it
+  module-level. Callers must not mutate the parsed mapping. `test_preload_golden.py` pins the
+  bundle and parts byte-for-byte; regenerate it only for a change meant to move the output.

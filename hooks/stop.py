@@ -158,18 +158,29 @@ def _iter_lines_backwards(path: Path, block: int = _TAIL_BLOCK):
     with path.open("rb") as f:
         f.seek(0, os.SEEK_END)
         pos = f.tell()
-        buf = b""
+        # Fragments of the line still being assembled, latest-in-file first.
+        # They are joined once, when the newline that starts the line shows
+        # up; prepending each block to a growing buffer instead copied (and
+        # re-split) the whole line per block, which is quadratic: one 50 MB
+        # tool_result line took 6 s, past the hook's 5 s budget.
+        pending: list[bytes] = []
         while pos > 0:
             step = min(block, pos)
             pos -= step
             f.seek(pos)
-            buf = f.read(step) + buf
-            lines = buf.split(b"\n")
-            buf = lines[0]
-            for line in reversed(lines[1:]):
+            data = f.read(step)
+            if b"\n" not in data:
+                pending.append(data)
+                continue
+            pieces = data.split(b"\n")
+            pending.append(pieces[-1])
+            yield b"".join(reversed(pending))
+            for line in reversed(pieces[1:-1]):
                 yield line
-        if buf:
-            yield buf
+            pending = [pieces[0]]
+        first = b"".join(reversed(pending))
+        if first:
+            yield first
 
 
 def _loads(raw: bytes) -> dict | None:
@@ -234,7 +245,10 @@ def _analyze_last_turn(transcript_path: str | None) -> tuple[str, str, int, floa
                         last_user_text = text.strip()
                         turn_start = _parse_timestamp(obj.get("timestamp"))
                         break
-            tail.append(raw)
+            # Only assistant entries are read below; keeping any other line
+            # (a huge tool_result, a snapshot) would just hold its memory.
+            if _ASSISTANT_HINT_RE.search(raw):
+                tail.append(raw)
     except OSError as e:
         sys.stderr.write(f"brain stop: cannot read transcript {p}: {e}\n")
         return "", "", 0, None
@@ -242,8 +256,6 @@ def _analyze_last_turn(transcript_path: str | None) -> tuple[str, str, int, floa
     assistant_texts: list[str] = []
     brain_tool_count = 0
     for raw in reversed(tail):
-        if not _ASSISTANT_HINT_RE.search(raw):
-            continue
         obj = _loads(raw)
         if obj is None or _role(obj) != "assistant":
             continue

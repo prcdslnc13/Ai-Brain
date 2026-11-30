@@ -65,3 +65,6 @@ changing anything a rule guards.
   `<!-- brain-compact source: … -->` sections, reclaims fully-absorbed sources, and merges into
   existing archives. It never rolls up a project's newest checkpoint (by name). Test fixtures use
   today-relative stamps.
+- **A project may not be named after a bookkeeping directory** (`EXCLUDE_DIRS`, any case):
+  `validate_project_name` refuses `Archive`, `.Index`, `_SETUP`, since `is_memory_path` would
+  hide everything saved there; `project_basename` turns such a cwd into no project.

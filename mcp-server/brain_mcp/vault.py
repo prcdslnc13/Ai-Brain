@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -177,6 +178,10 @@ def validate_project_name(project: str) -> str:
       `..\x`, `/etc/x`, `C:\x`, `C:x`, `\\server\share`, and mixed separators
     - control characters, NUL included
     - PROJECT_RESERVED_NAMES (Windows device names), with or without an extension
+    - a vault bookkeeping directory name (EXCLUDE_DIRS: `archive`, `_setup`,
+      `.index`) in any case: `is_memory_path` excludes every path through one,
+      case-folded, so a project named `Archive` saved fine and was then invisible to
+      list, recall and the index
     - longer than PROJECT_NAME_MAX_LEN
 
     Every project directory in the reference vault (2026-08-25: 34 of them, all
@@ -206,6 +211,12 @@ def validate_project_name(project: str) -> str:
     if ctrl:
         raise ProjectNameError(
             f"project name contains a control character (0x{ord(ctrl[0]):02x})"
+        )
+    if project.casefold() in _EXCLUDE_DIRS_FOLDED:
+        raise ProjectNameError(
+            f"{project!r} is reserved: the vault keeps its own bookkeeping in "
+            f"directories named {', '.join(sorted(EXCLUDE_DIRS))} (in any case), and "
+            "memories saved under it would never show up in list, recall or the index"
         )
     if project.split(".", 1)[0].lower() in PROJECT_RESERVED_NAMES:
         raise ProjectNameError(
@@ -302,7 +313,7 @@ def project_basename(project_cwd: str | None) -> str | None:
         return None
 
 
-_ENV_ROOT_CACHE: tuple[str, Path] | None = None
+_ENV_ROOT_CACHE: tuple[object, Path] | None = None
 
 
 def _env_brain_root() -> Path | None:
@@ -315,11 +326,15 @@ def _env_brain_root() -> Path | None:
     raw = os.environ.get("BRAIN_VAULT")
     if not raw:
         return None
-    if _ENV_ROOT_CACHE is None or _ENV_ROOT_CACHE[0] != raw:
-        try:
-            _ENV_ROOT_CACHE = (raw, Path(raw).expanduser().resolve() / "Brain")
-        except (OSError, RuntimeError, ValueError):
-            return None
+    try:
+        # A relative BRAIN_VAULT resolves against the cwd, as `vault_root()` does on
+        # every call: keyed on the raw string alone, a chdir left these predicates on
+        # the old root while `vault_root()` moved to the new one.
+        key = raw if Path(raw).expanduser().is_absolute() else (os.getcwd(), raw)
+        if _ENV_ROOT_CACHE is None or _ENV_ROOT_CACHE[0] != key:
+            _ENV_ROOT_CACHE = (key, Path(raw).expanduser().resolve() / "Brain")
+    except (OSError, RuntimeError, ValueError):
+        return None
     return _ENV_ROOT_CACHE[1]
 
 
@@ -339,10 +354,16 @@ def _rel_parts(path: Path | str, root: Path | None) -> tuple[tuple[str, ...] | N
     except ValueError:
         pass
     try:
-        rel = _comparable(p.resolve()).relative_to(_comparable(Path(root).resolve()))
-        return rel.parts, True
+        resolved = p.resolve()
+        rel = _comparable(resolved).relative_to(_comparable(Path(root).resolve()))
     except (OSError, RuntimeError, ValueError):
         return None, True
+    # `_comparable` case-folds on Windows, so `rel` is lower-cased there: return the
+    # same number of components from the unfolded resolved path instead, or
+    # `path_in_project(p, "Ai-Brain")` compared against `ai-brain` and failed
+    # whenever this fallback ran (the `\\?\` resolve flake). As forget_memory_archived.
+    depth = len(rel.parts)
+    return (resolved.parts[-depth:] if depth else ()), True
 
 
 def brain_rel_parts(path: Path | str, root: Path | None = None) -> tuple[str, ...] | None:
@@ -571,6 +592,33 @@ def _lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+# Per-call memo of parsed frontmatter, keyed by the YAML source text, active only
+# inside `collect_preload_candidates` (None everywhere else). The preload reads each
+# file's frontmatter for the scope check, `preload_mode`, `memory_summary` and
+# `strip_frontmatter`: ~4.4 parses per file, ~34 ms of a 42 ms collection, in each of
+# the PRELOAD_PARTS hook processes (F42-82). Keyed by the block's text, so it can only
+# ever return what parsing that same text returns; set fresh and reset per call, so it
+# can never go stale across calls; a ContextVar, so concurrent MCP worker threads
+# each get their own. Callers must not mutate the returned mapping (peel_frontmatter
+# copies it into a new dict).
+_FRONTMATTER_MEMO: ContextVar[dict | None] = ContextVar("_FRONTMATTER_MEMO", default=None)
+_YAML_INVALID = object()
+
+
+def _parse_frontmatter_block(src: str):
+    """`yaml.safe_load(src)`, or `_YAML_INVALID` on a YAMLError; memoised per preload."""
+    memo = _FRONTMATTER_MEMO.get()
+    if memo is not None and src in memo:
+        return memo[src]
+    try:
+        fm = yaml.safe_load(src)
+    except yaml.YAMLError:
+        fm = _YAML_INVALID
+    if memo is not None:
+        memo[src] = fm
+    return fm
+
+
 def _split_caller_frontmatter(content: str) -> tuple[dict, str] | None:
     """Return (fields, body) when `content` opens with a real YAML frontmatter block.
 
@@ -587,10 +635,7 @@ def _split_caller_frontmatter(content: str) -> tuple[dict, str] | None:
     close = _CLOSING_FENCE_RE.search(text, 3)
     if close is None:
         return None
-    try:
-        fm = yaml.safe_load(text[3:close.start()])
-    except yaml.YAMLError:
-        return None
+    fm = _parse_frontmatter_block(text[3:close.start()])
     if not isinstance(fm, dict):
         return None
     return fm, text[close.end():]
@@ -827,8 +872,41 @@ def _ripgrep_argv(rg: str, query: str, root: Path) -> list[str]:
 RIPGREP_TIMEOUT_S = 15
 
 
-def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
+def _project_search_scope(root: Path, project: str) -> Path | None:
+    """`projects/<project>/` when a lexical search may be confined to it, else None.
+
+    Confining rg (or the fallback walk) to the project directory must find exactly the
+    in-project files a whole-vault search finds (F42-81). Three ways it would not, each
+    of which returns None so the caller searches the whole vault as before:
+
+    - the directory is missing, a symlink or junction (rg does not descend a symlink
+      it meets during a walk, but follows one it is handed as the root), or escapes
+      the vault (`project_dir` raises);
+    - its name differs from `project` only by case: on APFS/NTFS `projects/WIDGET`
+      opens `projects/Widget`, and the paths rg reports would then carry the spelling
+      `path_in_project` matches, where the whole-vault walk carries the real one;
+    - the name starts with a dot: rg skips hidden directories during a walk, but not
+      one handed to it as the root.
+    """
+    if project.startswith("."):
+        return None
+    try:
+        scope = project_dir(project, root=root)
+        if project not in os.listdir(scope.parent) or not scope.is_dir() or scope.is_symlink():
+            return None
+        if _comparable(scope.resolve()) != _comparable(scope.parent.resolve() / project):
+            return None
+    except (OSError, ValueError):
+        return None
+    return scope
+
+
+def _ripgrep_search(query: str, root: Path, scope: Path | None = None) -> dict[Path, int]:
     """Literal (case-insensitive) matches -> occurrence count.
+
+    `scope` narrows the walk to one directory under `root` (see
+    `_project_search_scope`); `root` stays the Brain root that `is_memory_path` judges
+    paths against.
 
     Literal in both branches: the rg argv is fixed-string (see _ripgrep_argv) and
     the no-rg fallback is a plain substring count, so a query renders the same
@@ -852,7 +930,7 @@ def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
             # path (the hit was then dropped) or raised on bytes cp1252 leaves
             # undefined, and the except below threw away every lexical hit.
             out = subprocess.run(
-                _ripgrep_argv(rg, query, root),
+                _ripgrep_argv(rg, query, scope or root),
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 check=False, timeout=RIPGREP_TIMEOUT_S,
             )
@@ -878,7 +956,7 @@ def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
             pass
     if fallback:
         q = query.lower()
-        for p in root.rglob("*.md"):
+        for p in (scope or root).rglob("*.md"):
             try:
                 n = p.read_text(encoding="utf-8").lower().count(q)
             except Exception:
@@ -971,7 +1049,16 @@ def search_memories(query: str, mtype: str | None = None, project: str | None = 
         except Exception as e:
             print(f"brain embed unavailable, falling back to ripgrep: {e}", file=sys.stderr)
 
-    rg_hits = _ripgrep_search(query, root)
+    # With no vector hit in hand, a project recall's lexical search can be confined to
+    # the project directory: every hit outside it is dropped below, and with an empty
+    # vector list `_merge_lexical` keeps the extras in order, so dropping them sooner
+    # changes nothing (F42-81). With vector hits it is NOT safe: out-of-project extras
+    # occupy woven slots and the LEXICAL_MERGE_CAP head, so they shift where in-project
+    # extras land -- the whole vault is searched then, as before.
+    scope = _project_search_scope(root, project) if project and not ordered_paths else None
+    # Two-argument call when unscoped: the long-standing `(query, root)` shape that
+    # tests wrap with stand-ins.
+    rg_hits = _ripgrep_search(query, root, scope=scope) if scope else _ripgrep_search(query, root)
 
     # A file can vanish between ripgrep listing it and this sort reading it — a
     # checkpoint rollup, a `brain forget`, an Obsidian Sync delete. Raising from
@@ -993,6 +1080,12 @@ def search_memories(query: str, mtype: str | None = None, project: str | None = 
     # took the whole recall down with a FileNotFoundError.
     candidates = []
     for p in ordered_paths:
+        # The project filter below, applied before the parse instead of after it: the
+        # same predicate on the same path (`m.path is p`), so the result is identical,
+        # but a project recall no longer parses every file the vault-wide lexical
+        # search matched -- ~65 ms of a 92 ms recall on a 982-file vault (F42-81).
+        if project and not path_in_project(p, project):
+            continue
         try:
             candidates.append(Memory.from_file(p))
         except (OSError, ValueError):
@@ -1642,6 +1735,9 @@ def session_start_bundle(project: str | None = None, budget_kb: float | None = N
 def collect_preload_candidates(project: str | None = None) -> dict:
     """Read everything a preload *could* carry, once, in priority order.
 
+    Each frontmatter block is parsed once per call (`_FRONTMATTER_MEMO`, F42-82);
+    the memo is dropped when the call returns.
+
     Returns {"root", "project", "pinned": [...], "elastic": [...]} where each entry is
     {"label", "path", "content", "kind", "clipped", "raw_bytes"}. Pinned items are
     already clipped to their per-item cap; elastic items already have their Why
@@ -1649,6 +1745,14 @@ def collect_preload_candidates(project: str | None = None) -> dict:
     way in, not on the way out: the bundle dict is also returned raw over MCP
     (`brain_session_start`), and the budget must count the bytes that actually ship.
     """
+    token = _FRONTMATTER_MEMO.set({})
+    try:
+        return _collect_preload_candidates(project)
+    finally:
+        _FRONTMATTER_MEMO.reset(token)
+
+
+def _collect_preload_candidates(project: str | None) -> dict:
     root = vault_root()
     machine_on = machine_scope_enabled()
     project_on = project_scope_enabled()
@@ -1941,7 +2045,37 @@ def ensure_project_overview_stub(project: str, project_cwd: str | Path | None) -
     written = write_project_overview_stub(project, project_cwd)
     if written is not None:
         _try_embed_upsert(written)
+        return written
+    # Another part usually wins the write race (all PRELOAD_PARTS start together), so
+    # "this call wrote it" left the stub unindexed in most first sessions. Index the
+    # stub whoever wrote it -- never a real overview, and only when the index does not
+    # already hold it at its current mtime, so a project whose stub lingers does not
+    # load the embedding model every session.
+    if project:
+        try:
+            overview = project_dir(project, "overview.md", root=vault_root())
+        except (RuntimeError, ValueError):
+            return written
+        if overview.exists() and is_overview_stub(overview) and not _indexed_at_current_mtime(overview):
+            _try_embed_upsert(overview)
     return written
+
+
+def _indexed_at_current_mtime(path: Path) -> bool:
+    """True when the embedding index holds `path` at its current mtime; False on any
+    doubt (no index, locked, unreadable), which only costs a redundant upsert."""
+    try:
+        from . import embed as _embed
+        mtime = path.stat().st_mtime
+        conn = _embed._connect_ro(timeout=1.0)
+        try:
+            row = conn.execute("SELECT mtime FROM embeddings WHERE path = ?",
+                               (_embed._index_key(path, vault_root()),)).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    return row is not None and not _embed._mtime_changed(mtime, row[0])
 
 
 def write_project_overview_stub(project: str, project_cwd: str | Path | None) -> Path | None:

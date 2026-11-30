@@ -1370,3 +1370,77 @@ parts would wait on part 1 inside the hook budget, and it is new cross-process s
   doubled-block files' inner fields count. Single-block bytes are unchanged.
 - *`_ripgrep_search` returns `{}` for a blank query and runs rg with a timeout*
   (`RIPGREP_TIMEOUT_S`); a timeout falls back to the in-process scan.
+
+### `stop.py`'s backwards line reader is linear in line length (2026-11-30, F42-80)
+
+`_iter_lines_backwards` used to do `buf = f.read(block) + buf` and re-split `buf` per 64 KB
+block, so a single transcript line of N bytes cost O(N^2/block): one tool_result line took
+0.05 s at 5 MB, 1.1 s at 20 MB and 7.1 s at 50 MB, past the hook's 5 s timeout, which silently
+drops the gate and the audit row. It now keeps the unfinished line as a list of fragments and
+joins once when the line's starting newline appears (0.012 s at 50 MB, identical output).
+`_analyze_last_turn` also keeps only assistant-hint lines in `tail`, since nothing else is read.
+`test_stop_reader_scaling.py` holds the old reader as a reference and diffs it on edge cases
+and seeded random input. A cheap "is this a tool_result" pre-check before `json.loads` was
+left out: a user entry can carry text beside a tool_result, and parsing a 50 MB line costs
+only ~40 ms.
+
+### `doctor.check()` reads each file once per run, through a cache that dies with the run (2026-11-30, F42-83)
+
+Four checks (frontmatter, descriptions, memory sizes, pinned sizes) each re-read the same
+memory files and walked the same directories, and `_check_sync_conflicts` walked the whole
+vault once per conflict pattern, inside SessionStart part 1. `check()` now builds one
+`_RunCache` and passes it to the checks: `text()` (errors cached and re-raised, so each check
+still handles a non-UTF-8 or unreadable file exactly as before), `frontmatter()` (the
+frontmatter check's strict parse), `rglob()` and `is_overview_stub()`. It is never
+module-level: tests and the MCP server call `check()` repeatedly while the vault changes. The
+conflict scan is one `rglob("*.md")` tested against all three globs as one regex.
+
+What could not be shared: YAML parsing, not I/O, is most of these checks' cost, and most of
+it happens inside vault functions (`preload_item_text` behind the size check, `peel_frontmatter`
+and `nested_frontmatter` behind the description check, the bundle assembly behind the budget
+check). Those stay the single definition of what they compute, so doctor does not reimplement
+them to share a parse. Measured on a 982-file vault: 211 ms to 190 ms. Also measured and
+refuted as costs: reading `activity.md` from the tail or sharing its rows (0.5 ms), and one
+sqlite connection for all index checks (0.6 ms, and it would couple their independent
+`INDEX_BUSY` degradation). `test_doctor_run_cache.py` diffs findings and banner against a
+golden captured before the refactor, counts doctor-originated reads per file, and checks
+that consecutive runs see a changed vault.
+
+`INDEX_MALFORMED_ROWS` (warn), added to the vector-index check at the same time (follow-up
+to F42-72), counts rows whose vector is not `EMBED_DIM` float32s with
+`malformed_vector_rows(timeout=index_busy_timeout())`. A lock there is `INDEX_BUSY`. Its hint
+does not say "run `brain reindex`" by itself, because reindex re-embeds by mtime and recipe
+only and leaves a bad blob alone: the fix is a rebuild of the index.
+
+### Project recall filters by path before it parses, and scopes rg only when no vector hit is in hand (2026-11-30, F42-81)
+
+`search_memories(..., project=P)` parsed every file the vault-wide lexical search matched and
+only then kept those under `projects/P/`: on a 931-file vault, 980 parses of which 4 survived.
+The project test now runs on the path before `Memory.from_file`: the same predicate on the
+same path, so the result cannot change. Measured: 92 ms to 3 ms (no rg), 101 ms to 14 ms (rg).
+
+The lexical search is confined to `projects/P/` (`_project_search_scope`) **only when the
+vector stage returned nothing**. With vector hits, out-of-project lexical extras still occupy
+the woven `LEXICAL_SLOT_EVERY` slots and the `LEXICAL_MERGE_CAP` head before the filter drops
+them, so removing them earlier moves where in-project extras land. `_project_search_scope`
+returns None (search the whole vault, as before) for a missing, symlinked or escaping
+directory (rg follows a symlink it is handed as the root, never one met in a walk), a name
+that matches only case-insensitively (`projects/WIDGET` opens `Widget` on APFS/NTFS and the
+reported paths would then carry the wrong spelling), and a dot-name (rg skips hidden
+directories in a walk but not as the root). Parent `.ignore`/`.rgignore` anchoring was checked
+by hand and agrees. Session checkpoints are still parsed: `render.recall_payload` counts them
+(`sessions_excluded`, and type `session` outside `sessions/` counts too), and an unreadable one
+is not counted, so skipping the parse would change the counts. `test_recall_prescope.py`
+compares the whole payload, text and JSON, against a copy of the pre-change function.
+
+### The preload parses each frontmatter block once per call (2026-11-30, F42-82)
+
+The scope check, `preload_mode`, `memory_summary` and `strip_frontmatter` each re-parsed the
+same frontmatter: 452 YAML parses for 124 elastic files, ~34 ms of a 44 ms collection, in each
+of the 8 SessionStart processes. `collect_preload_candidates` now sets `_FRONTMATTER_MEMO`, a
+ContextVar dict keyed by the YAML source text, for the duration of the call; the public
+helpers are unchanged and still parse alone everywhere else. Keyed by text, so it can only
+return what parsing that text returns; reset per call, so never stale; per thread. 44 ms to
+19 ms. `test_preload_golden.py` holds hashes of the bundle and every rendered part under
+every opt-out combination, generated before the change, and bounds parses per block.
+Callers must not mutate the mapping `_split_caller_frontmatter` returns.

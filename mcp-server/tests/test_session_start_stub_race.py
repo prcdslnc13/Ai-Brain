@@ -80,6 +80,25 @@ def test_only_part_one_indexes_the_stub(fat_vault: Path, tmp_path: Path, monkeyp
     upserts.clear()
     _run_parts(range(2, N + 1), monkeypatch, capsys, str(tmp_path / "Proj"))
     assert upserts == [] and _overview(fat_vault).exists()
+    # The usual race: another part wrote the stub first. Part 1 still indexes it.
+    _run_parts([1], monkeypatch, capsys, str(tmp_path / "Proj"))
+    assert upserts == [_overview(fat_vault)]
+
+
+def test_part_one_indexes_a_stub_only_when_the_index_lacks_it(
+        fat_vault: Path, tmp_path: Path, monkeypatch, capsys):
+    """Never a real overview; and not again once the index holds the stub at its
+    current mtime, so a lingering stub does not load the model every session."""
+    upserts: list[Path] = []
+    monkeypatch.setattr(vault, "_try_embed_upsert", lambda p: upserts.append(Path(p)))
+    _run_parts([1], monkeypatch, capsys, str(tmp_path / "Proj"))
+    assert upserts == [], "a real overview is never indexed by the hook"
+
+    _overview(fat_vault).unlink()
+    vault.write_project_overview_stub("Proj", str(tmp_path / "Proj"))
+    monkeypatch.setattr(vault, "_indexed_at_current_mtime", lambda p: True)
+    _run_parts([1], monkeypatch, capsys, str(tmp_path / "Proj"))
+    assert upserts == []
 
 
 def test_no_part_overwrites_an_existing_overview(fat_vault: Path, tmp_path: Path,
