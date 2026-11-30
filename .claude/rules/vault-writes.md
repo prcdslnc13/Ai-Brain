@@ -37,7 +37,15 @@ changing anything a rule guards.
   on Windows writes CRLF otherwise (`test_vault_line_endings.py`). The CLI forces UTF-8 on stdio; `--project` filtering uses
   `vault.path_in_project()`. Doctor flags `MALFORMED_FRONTMATTER`.
 - **`vault.is_memory_path()` is the only answer to "is this a memory".** Route every enumeration
-  through it; a test fails on literal bookkeeping filenames elsewhere.
+  through it; a test fails on literal bookkeeping filenames elsewhere. `EXCLUDE_FILES` applies
+  at the Brain root only (`user/activity.md` is a memory); exclusions compare case-folded.
+- **Path predicates test components inside the vault, never `Path(p).parts`.** Use
+  `vault.brain_rel_parts()`, `is_memory_path(p, root)`, `path_in_project`, `is_session_path`;
+  a vault under a folder named `archive`/`sessions`/`projects/x` must behave like any other
+  (`test_vault_location_invariance.py`).
+- **Caller text is LF-normalised on the way in** (`vault._lf()` in `_render_memory` and
+  `write_checkpoint`), and one bad file costs one entry on every read surface
+  (`test_malformed_memory_files.py`).
 - **`brain list` is capped, round-robin across types.** Don't simplify it to a slice — path order
   dropped whole categories. Omissions are reported with the filters that would narrow them.
 - **Recall/list output is capped; don't remove the caps.** `top_k` defaults to 3 and clamps at
@@ -48,7 +56,8 @@ changing anything a rule guards.
   `vault._comparable()`, always.
 - **A save that replaces a memory archives the previous version** under
   `Brain/archive/versions/` (`VERSION_KEEP`=5, monotonic names) and reports it; a byte-identical
-  re-save writes nothing; `slugify` transliterates via NFKD and hashes when no ASCII survives;
+  re-save writes nothing; `slugify` transliterates via NFKD and hashes when no ASCII survives,
+  and caps at `SLUG_MAX_BYTES` (200, never lower: real slugs reach 101) with a hash suffix;
   caller frontmatter is honoured only as a mapping; `forget_memory` requires a `.md` that
   `is_memory_path` accepts, and archives it to `archive/versions/` the same way before deleting;
   it refuses a symlink and acts only on the resolved in-vault file (`test_forget_symlinks.py`).

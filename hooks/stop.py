@@ -128,14 +128,17 @@ def _message_text(msg) -> str:
         content = msg.get("content")
         if isinstance(content, list):
             parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-            return " ".join(p for p in parts if p)
+            return " ".join(p for p in parts if p and isinstance(p, str))
         if isinstance(content, str):
             return content
     return ""
 
 
 def _role(obj: dict) -> str | None:
-    return obj.get("type") or (obj.get("message") or {}).get("role") or obj.get("role")
+    msg = obj.get("message")
+    inner = msg.get("role") if isinstance(msg, dict) else None
+    role = obj.get("type") or inner or obj.get("role")
+    return role if isinstance(role, str) else None
 
 
 # Cheap byte-level pre-filters so a line is only json-parsed when it can matter.
@@ -172,7 +175,7 @@ def _iter_lines_backwards(path: Path, block: int = _TAIL_BLOCK):
 def _loads(raw: bytes) -> dict | None:
     try:
         obj = json.loads(raw.decode("utf-8", errors="replace"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except ValueError:
         return None
     return obj if isinstance(obj, dict) else None
 
@@ -253,10 +256,11 @@ def _analyze_last_turn(transcript_path: str | None) -> tuple[str, str, int, floa
                 ctype = c.get("type")
                 if ctype == "text":
                     t = c.get("text", "")
-                    if t:
+                    if t and isinstance(t, str):
                         assistant_texts.append(t)
                 elif ctype == "tool_use":
-                    if c.get("name", "") in BRAIN_SAVE_TOOL_NAMES:
+                    name = c.get("name", "")
+                    if isinstance(name, str) and name in BRAIN_SAVE_TOOL_NAMES:
                         brain_tool_count += 1
         elif isinstance(content, str):
             assistant_texts.append(content)
@@ -331,15 +335,20 @@ def brain_tools_callable() -> bool:
             if not f.exists():
                 continue
             cfg = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # incl. UnicodeDecodeError
             return True  # can't tell → assume available, don't suppress
-        if "brain" in (cfg.get("mcpServers") or {}):
+        if not isinstance(cfg, dict):
+            return True  # unexpected shape: same "can't tell" answer
+        servers = cfg.get("mcpServers")
+        if isinstance(servers, dict) and "brain" in servers:
             return True
     return False
 
 
 def main() -> None:
     payload = read_payload()
+    if not isinstance(payload, dict):
+        payload = {}
     project = project_basename(payload) or "unknown"
     account = os.environ.get("BRAIN_ACCOUNT", "claude")
     transcript = payload.get("transcript_path")
@@ -356,7 +365,7 @@ def main() -> None:
     tools_ok = brain_tools_callable()
     system_turn = is_system_turn(last_user)
 
-    snippet = last_user.replace("\n", " ")[:80]
+    snippet = last_user.replace("\r", " ").replace("\n", " ")[:80]
     columns = (
         f"[sig={_yn(signal)} sav={_yn(saved)} nud={_yn(nudged)} "
         f"pro={_yn(promised)} too={_yn(tools_ok)} sys={_yn(system_turn)} "

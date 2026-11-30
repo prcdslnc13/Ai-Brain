@@ -90,6 +90,37 @@ def is_system_turn(text: str) -> bool:
     return bool(text and text.strip()) and not user_authored_text(text)
 
 
+def _iter_json_objects(path: Path):
+    """Yield each JSON *object* line of a JSONL file; skip everything else.
+
+    One shared guard for every JSONL reader here. Opened with errors="replace"
+    (an invalid byte in one line must not lose the whole session), and a line
+    that is empty, truncated, or valid JSON but not an object (`5`, `[1]`,
+    `"s"`, `null`) is skipped rather than reaching a caller that calls `.get`.
+    """
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _as_text(value) -> str:
+    """A stripped string from a field that should be one, else ''."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _project_key(cwd) -> str | None:
+    """The project name for a cwd: `vault.project_basename`, the single definition."""
+    return _vault.project_basename(cwd) if isinstance(cwd, str) and cwd else None
+
+
 def _extract_text(content) -> str:
     if isinstance(content, str):
         return content
@@ -97,7 +128,7 @@ def _extract_text(content) -> str:
         parts = []
         for c in content:
             if isinstance(c, dict):
-                if c.get("type") == "text" and c.get("text"):
+                if c.get("type") == "text" and isinstance(c.get("text"), str) and c["text"]:
                     parts.append(c["text"])
                 elif c.get("type") == "tool_use":
                     parts.append(f"[tool_use: {c.get('name', '?')}]")
@@ -115,36 +146,34 @@ def parse_claude_transcript(path: Path) -> dict:
     if not path.exists():
         return {"user_msgs": [], "assistant_msgs": [], "tool_calls": []}
 
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    try:
+        objects = list(_iter_json_objects(path))
+    except OSError:
+        objects = []
+    for obj in objects:
+        raw_msg = obj.get("message")
+        msg = raw_msg if isinstance(raw_msg, (dict, str)) and raw_msg else obj
+        role = (obj.get("type")
+                or (msg.get("role") if isinstance(msg, dict) else None)
+                or obj.get("role"))
 
-            msg = obj.get("message") or obj
-            role = obj.get("type") or msg.get("role") or obj.get("role")
-
-            if role == "user":
-                text = _extract_text(msg.get("content") if isinstance(msg, dict) else msg)
-                if text and not text.startswith("[tool_result"):
-                    authored = user_authored_text(text)
-                    if authored:
-                        user_msgs.append(authored)
-            elif role == "assistant":
-                content = msg.get("content") if isinstance(msg, dict) else msg
-                if isinstance(content, list):
-                    for c in content:
-                        if isinstance(c, dict):
-                            if c.get("type") == "text" and c.get("text"):
-                                assistant_msgs.append(c["text"].strip())
-                            elif c.get("type") == "tool_use":
-                                tool_calls.append(c.get("name", "?"))
-                elif isinstance(content, str):
-                    assistant_msgs.append(content.strip())
+        if role == "user":
+            text = _extract_text(msg.get("content") if isinstance(msg, dict) else msg)
+            if text and not text.startswith("[tool_result"):
+                authored = user_authored_text(text)
+                if authored:
+                    user_msgs.append(authored)
+        elif role == "assistant":
+            content = msg.get("content") if isinstance(msg, dict) else msg
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict):
+                        if c.get("type") == "text" and isinstance(c.get("text"), str) and c["text"]:
+                            assistant_msgs.append(c["text"].strip())
+                        elif c.get("type") == "tool_use":
+                            tool_calls.append(str(c.get("name", "?")))
+            elif isinstance(content, str):
+                assistant_msgs.append(content.strip())
 
     return {
         "user_msgs": user_msgs,
@@ -166,14 +195,21 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     # never be the thing that damages the operator's session history. The path
     # is percent-encoded — a `#`, `?` or `%` in it would otherwise truncate the
     # URI and open some other file (same bug class as embed.index_uri).
-    conn = sqlite3.connect(
-        "file:" + quote(db_path.as_posix(), safe="/:") + "?mode=ro", uri=True
-    )
+    try:
+        conn = sqlite3.connect(
+            "file:" + quote(db_path.as_posix(), safe="/:") + "?mode=ro", uri=True
+        )
+    except sqlite3.Error as e:
+        raise CherrydError(f"{db_path} cannot be opened: {e}") from e
     conn.row_factory = sqlite3.Row
+    # A TEXT value that is not valid UTF-8 must degrade to U+FFFD, not raise
+    # OperationalError out of fetchall() and lose the whole session.
+    conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
     try:
         names = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
     except sqlite3.DatabaseError as e:
+        conn.close()
         raise CherrydError(f"{db_path} is not a readable SQLite database: {e}") from e
     missing = {"sessions", "events", "projects"} - names
     if missing:
@@ -202,6 +238,8 @@ def cherryd_sessions(db_path: Path) -> list[dict]:
              ORDER BY last_event_id IS NULL, last_event_id DESC, s.id DESC
             """
         ).fetchall()
+    except sqlite3.DatabaseError as e:
+        raise CherrydError(f"{db_path} is not a cherryd event log: {e}") from e
     finally:
         conn.close()
     return [dict(r) for r in rows]
@@ -230,6 +268,8 @@ def parse_cherryd_session(db_path: Path, session_id: int) -> dict:
             "SELECT id, kind, payload, ts FROM events WHERE session_id = ? ORDER BY seq ASC",
             (session_id,),
         ).fetchall()
+    except sqlite3.DatabaseError as e:
+        raise CherrydError(f"{db_path} is not a cherryd event log: {e}") from e
     finally:
         conn.close()
 
@@ -244,19 +284,22 @@ def parse_cherryd_session(db_path: Path, session_id: int) -> dict:
         last_ts = r["ts"] or last_ts
         try:
             payload = json.loads(r["payload"])
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
             continue
         kind = r["kind"] or payload.get("kind")
         if kind == "user_input":
-            text = (payload.get("content") or "").strip()
+            text = _as_text(payload.get("content"))
             if text:
                 user_msgs.append(text)
         elif kind == "assistant_text":
-            text = (payload.get("content") or "").strip()
+            text = _as_text(payload.get("content"))
             if text:
                 assistant_msgs.append(text)
         elif kind == "tool_start":
-            tool_calls.append(payload.get("tool_name") or "?")
+            name = payload.get("tool_name")
+            tool_calls.append(name if isinstance(name, str) and name else "?")
         elif kind == "turn_complete":
             turns += 1
 
@@ -268,7 +311,7 @@ def parse_cherryd_session(db_path: Path, session_id: int) -> dict:
         "session_id": meta["id"],
         "created_at": meta["created_at"],
         "cwd": cwd,
-        "project": Path(cwd).name if cwd else None,
+        "project": _project_key(cwd),
         "turns_completed": turns,
         "last_event_id": last_event_id,
         "last_ts": last_ts,
@@ -286,8 +329,9 @@ def _pi_text(content) -> str:
     if isinstance(content, str):
         return content.strip()
     if isinstance(content, list):
-        parts = [c.get("text", "") for c in content
-                 if isinstance(c, dict) and c.get("type") == "text" and c.get("text")]
+        parts = [c["text"] for c in content
+                 if isinstance(c, dict) and c.get("type") == "text"
+                 and isinstance(c.get("text"), str) and c["text"]]
         return " ".join(parts).strip()
     return ""
 
@@ -326,23 +370,19 @@ def parse_pi_session(path: Path) -> dict:
     entries: dict[str, dict] = {}
     last_id: str | None = None
 
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if obj.get("type") == "session":
-                header = obj
-                continue
-            eid = obj.get("id")
-            if not isinstance(eid, str):
-                continue
-            entries[eid] = obj
-            last_id = eid
+    try:
+        objects = list(_iter_json_objects(path))
+    except OSError as e:
+        raise PiSessionError(f"cannot read {path}: {e}") from e
+    for obj in objects:
+        if obj.get("type") == "session":
+            header = obj
+            continue
+        eid = obj.get("id")
+        if not isinstance(eid, str):
+            continue
+        entries[eid] = obj
+        last_id = eid
 
     if not header and not entries:
         raise PiSessionError(f"{path} is not a pi session log (no entries)")
@@ -365,26 +405,31 @@ def parse_pi_session(path: Path) -> dict:
     for entry in branch:
         if entry.get("type") != "message":
             continue
-        msg = entry.get("message") or {}
+        msg = entry.get("message")
+        if not isinstance(msg, dict):
+            continue
         role = msg.get("role")
         if role == "user":
             text = _pi_text(msg.get("content"))
             if text:
                 user_msgs.append(text)
         elif role == "assistant":
-            for c in msg.get("content") or []:
+            blocks = msg.get("content")
+            for c in blocks if isinstance(blocks, list) else []:
                 if not isinstance(c, dict):
                     continue
-                if c.get("type") == "text" and c.get("text"):
+                if c.get("type") == "text" and isinstance(c.get("text"), str) and c["text"]:
                     assistant_msgs.append(c["text"].strip())
                 elif c.get("type") == "toolCall":
-                    tool_calls.append(c.get("name") or "?")
+                    name = c.get("name")
+                    tool_calls.append(name if isinstance(name, str) and name else "?")
         elif role == "bashExecution":
             # The operator's own `!command`, not a model tool call -- kept in
             # the histogram under a distinct name so the two never blur.
             tool_calls.append("bash!")
 
-    cwd = header.get("cwd") or ""
+    cwd = header.get("cwd")
+    cwd = cwd if isinstance(cwd, str) else ""
     return {
         "user_msgs": user_msgs,
         "assistant_msgs": assistant_msgs,
@@ -392,7 +437,7 @@ def parse_pi_session(path: Path) -> dict:
         "session_id": header.get("id"),
         "created_at": header.get("timestamp"),
         "cwd": cwd,
-        "project": Path(cwd).name if cwd else None,
+        "project": _project_key(cwd),
         "session_file": str(path),
         "last_entry_id": last_id,
         "entry_count": len(branch),
@@ -470,9 +515,10 @@ def _state_path() -> Path:
 
 def _load_state() -> dict:
     try:
-        return json.loads(_state_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        state = json.loads(_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         return {}
+    return state if isinstance(state, dict) else {}
 
 
 def _save_state(state: dict) -> None:

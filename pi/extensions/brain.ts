@@ -122,6 +122,8 @@ interface SpawnResult {
 	stderr: string;
 	/** Set when the process could not be started at all (ENOENT, EINVAL, …). */
 	spawnError?: string;
+	/** True when the AbortSignal fired: not a failure of the command, so never warned about. */
+	aborted?: boolean;
 }
 
 /**
@@ -160,6 +162,11 @@ function spawnCapture(
 					return;
 				}
 				const e = err as ExecFileException;
+				// An aborted execFile reports code "ABORT_ERR" (name "AbortError").
+				if ((e.code as unknown) === "ABORT_ERR" || e.name === "AbortError") {
+					resolveResult({ code: null, killed: true, stdout: out, stderr: errText, aborted: true });
+					return;
+				}
 				const code = typeof e.code === "number" ? e.code : null;
 				resolveResult({
 					code,
@@ -269,6 +276,8 @@ export default function brainExtension(pi: ExtensionAPI) {
 		stderr: string;
 		/** Set when the command was killed by the timeout rather than failing. */
 		timedOut?: boolean;
+		/** Set when the caller's AbortSignal cancelled it. Not an error, never warned. */
+		aborted?: boolean;
 	}
 
 	async function run(
@@ -285,6 +294,9 @@ export default function brainExtension(pi: ExtensionAPI) {
 				timeout: timeoutMs,
 				signal,
 			});
+			if (res.aborted) {
+				return { ok: false, stdout: "", stderr: "aborted", aborted: true };
+			}
 			if (res.spawnError) {
 				warnOnce(ctx, `throw:${cmd}`, `could not run ${cmd}: ${res.spawnError}`);
 				return { ok: false, stdout: "", stderr: res.spawnError };
@@ -301,6 +313,9 @@ export default function brainExtension(pi: ExtensionAPI) {
 			}
 			return { ok: true, stdout: res.stdout, stderr: res.stderr };
 		} catch (err) {
+			if (signal?.aborted || (err as { name?: string }).name === "AbortError") {
+				return { ok: false, stdout: "", stderr: "aborted", aborted: true };
+			}
 			warnOnce(ctx, `throw:${cmd}`, `could not run ${cmd}: ${(err as Error).message}`);
 			return { ok: false, stdout: "", stderr: String(err) };
 		}
@@ -486,9 +501,17 @@ export default function brainExtension(pi: ExtensionAPI) {
 		if (preloaded || envOff("BRAIN_PI_PRELOAD")) return;
 		preloaded = true;
 
-		const args = ["--project", projectOf(ctx), "--budget-kb", String(budgetKb)];
+		// Glued `--name=value`: a project name starting with "-" is a value, not an option.
+		const args = [`--project=${projectOf(ctx)}`, `--budget-kb=${budgetKb}`];
 		if (!envOff("BRAIN_PI_SLIM")) args.push("--slim");
 		const res = await run(prepCmd, args, ctx, ctx.signal);
+		if (res.aborted || ctx.signal?.aborted) {
+			// The first turn was cancelled before the bundle arrived: let the next
+			// turn try again. Only an abort resets this; a brain-prep that fails
+			// on its own must not be re-spawned (and block) on every turn.
+			preloaded = false;
+			return;
+		}
 		const bundle = res.ok ? res.stdout.trim() : "";
 
 		// The AGENTS.md snippet and this extension are meant to compose, not
@@ -527,39 +550,69 @@ export default function brainExtension(pi: ExtensionAPI) {
 	 * it must never surface an approval prompt.
 	 */
 	let checkpointInFlight: Promise<void> | null = null;
+	// At most one follow-up waits behind the in-flight run. Further callers join it
+	// and only update the source it will carry: a run in flight read the session
+	// file before the entries those callers care about, so a shutdown must not be
+	// answered with its stale result, but ten waiters need one more run, not ten.
+	let queuedCheckpoint: { ctx: ExtensionContext; source: string; promise: Promise<void> } | null = null;
 
-	async function checkpoint(ctx: ExtensionContext, source: string): Promise<void> {
-		if (envOff("BRAIN_PI_CHECKPOINT")) return;
+	async function runCheckpoint(ctx: ExtensionContext, source: string): Promise<void> {
 		const sessionFile = ctx.sessionManager.getSessionFile();
 		if (!sessionFile) {
 			warnOnce(ctx, "ephemeral", "session is ephemeral (no session file) — nothing to checkpoint");
 			return;
 		}
-		if (checkpointInFlight) return checkpointInFlight;
-		checkpointInFlight = (async () => {
-			// No ctx.signal here: a checkpoint fired by compaction or shutdown
-			// must outlive the turn that triggered it.
-			const res = await run(
-				brainCmd,
-				["checkpoint", projectOf(ctx), "--from-pi", sessionFile, "--source", source, "--json"],
-				ctx,
-			);
-			if (!res.ok) return;
-			try {
-				const parsed = JSON.parse(res.stdout.trim() || "{}");
-				if (parsed.written && ctx.hasUI) {
-					ctx.ui.notify(`Brain: checkpointed (${source})`, "info");
-				}
-			} catch {
-				// Output shape changed or was empty; the write either happened or
-				// warnOnce already reported the failure. Nothing to add.
-			}
-		})();
+		// No ctx.signal here: a checkpoint fired by compaction or shutdown
+		// must outlive the turn that triggered it. Operator env, never toolEnv:
+		// --from-pi is refused under the agent surface. Glued option values, and
+		// the project after `--`, so a name starting with "-" is not an option.
+		const res = await run(
+			brainCmd,
+			["checkpoint", `--from-pi=${sessionFile}`, `--source=${source}`, "--json", "--", projectOf(ctx)],
+			ctx,
+		);
+		if (!res.ok) return;
 		try {
-			await checkpointInFlight;
-		} finally {
-			checkpointInFlight = null;
+			const parsed = JSON.parse(res.stdout.trim() || "{}");
+			if (parsed.written && ctx.hasUI) {
+				ctx.ui.notify(`Brain: checkpointed (${source})`, "info");
+			}
+		} catch {
+			// Output shape changed or was empty; the write either happened or
+			// warnOnce already reported the failure. Nothing to add.
 		}
+	}
+
+	function startCheckpoint(ctx: ExtensionContext, source: string): Promise<void> {
+		const p: Promise<void> = runCheckpoint(ctx, source)
+			.catch(() => undefined)
+			.finally(() => {
+				// A queued follow-up replaces this one itself; clearing here would
+				// let a new caller slip in and start a second concurrent run.
+				if (checkpointInFlight === p && !queuedCheckpoint) checkpointInFlight = null;
+			});
+		checkpointInFlight = p;
+		return p;
+	}
+
+	function checkpoint(ctx: ExtensionContext, source: string): Promise<void> {
+		if (envOff("BRAIN_PI_CHECKPOINT")) return Promise.resolve();
+		if (checkpointInFlight) {
+			if (queuedCheckpoint) {
+				// Latest request wins: its snapshot is the newest and its label the most specific.
+				queuedCheckpoint.ctx = ctx;
+				queuedCheckpoint.source = source;
+				return queuedCheckpoint.promise;
+			}
+			const queued = { ctx, source, promise: Promise.resolve() };
+			queued.promise = checkpointInFlight.then(() => {
+				queuedCheckpoint = null;
+				return startCheckpoint(queued.ctx, queued.source);
+			});
+			queuedCheckpoint = queued;
+			return queued.promise;
+		}
+		return startCheckpoint(ctx, source);
 	}
 
 	// The real signal, not a proxy for it: pi tells us a compaction is about to
@@ -598,7 +651,13 @@ export default function brainExtension(pi: ExtensionAPI) {
 				return;
 			}
 			if (sub === "recall" || sub === "list") {
-				const argv = sub === "recall" ? ["recall", rest.join(" ")] : ["list", ...rest];
+				if (sub === "recall" && rest.length === 0) {
+					ctx.ui.notify("Brain: usage — /brain recall <query>", "warning");
+					return;
+				}
+				// recall: the query follows `--`, so "-foo" is text, not an option.
+				// list deliberately passes the user's own flags through.
+				const argv = sub === "recall" ? ["recall", "--", rest.join(" ")] : ["list", ...rest];
 				const res = await run(brainCmd, argv, ctx);
 				const text = res.ok ? res.stdout.trim() || "(nothing)" : "brain failed";
 				// nextTurn: the user asked for this, so it belongs in context, but

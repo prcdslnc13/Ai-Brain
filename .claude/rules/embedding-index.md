@@ -63,3 +63,10 @@ changing anything a rule guards.
 - **The reindex lock is pid-owned, heartbeated, and stale only when old AND dead; the recipe
   lives on each row so a rebuild resumes.** Never plant a literal pid in a test — use
   `conftest.dead_pid`. Drive `sync()` in tests with the stub-embedder pattern.
+- **A dead owner's reindex lock is stale after a 5 s grace; a live owner's is held until
+  abandon.** `_lock_state`'s table: ≤ `REINDEX_LOCK_GRACE_S` held; > `REINDEX_LOCK_ABANDON_S`
+  stale; otherwise alive → held, dead → stale, unknown → the `REINDEX_LOCK_STALE_S` age rule.
+  Never shorten the live-owner case (F14/F15). Assumes the lock is machine-local. The MCP
+  warmup also releases via `atexit`.
+- **`_MATRIX_CACHE` keys on the index path; a malformed vector row is skipped and reported,
+  never fatal.** Touch the cache only under `_MATRIX_LOCK`.

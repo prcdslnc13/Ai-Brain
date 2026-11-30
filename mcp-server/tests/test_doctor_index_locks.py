@@ -10,6 +10,7 @@ produced destructive advice on an ordinary session start.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -147,7 +148,7 @@ def test_doctor_stays_inside_the_hook_budget_during_a_reindex(
     monkeypatch.setenv("BRAIN_EMBED", "1")
     lock = populated_vault / ".index" / "reindex.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.write_text("12345", encoding="utf-8")
+    lock.write_text(str(os.getpid()), encoding="utf-8")  # a live owner
 
     holder = sqlite3.connect(index_db, timeout=30)
     holder.execute("BEGIN EXCLUSIVE")
@@ -177,7 +178,7 @@ def test_reindex_lock_defers_index_checks(populated_vault: Path, index_db: Path)
     """
     lock = populated_vault / ".index" / "reindex.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
-    lock.write_text("12345", encoding="utf-8")
+    lock.write_text(str(os.getpid()), encoding="utf-8")  # a live owner
 
     assert doctor._reindex_running() is True
     assert [f.code for f in doctor._check_vector_index(populated_vault)] == ["INDEX_BUSY"]
@@ -202,6 +203,26 @@ def test_a_stale_lock_does_not_defer_checks_forever(
     ancient = time.time() - (embed.REINDEX_LOCK_STALE_S + 60)
     os.utime(lock, (ancient, ancient))
 
+    assert doctor._reindex_running() is False
+    assert [f.code for f in doctor._check_vector_index(populated_vault)] == ["INDEX_OK"]
+
+
+def test_a_dead_owner_stops_deferring_checks_after_the_grace(
+    populated_vault: Path, index_db: Path, dead_pid: int
+) -> None:
+    """F42-70: a lock leaked by a crashed holder stops muting the index checks
+    after REINDEX_LOCK_GRACE_S, not after REINDEX_LOCK_STALE_S."""
+    import time
+
+    from brain_mcp import embed
+
+    lock = populated_vault / ".index" / "reindex.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(str(dead_pid), encoding="utf-8")
+    assert doctor._reindex_running() is True, "inside the grace the lock still counts"
+
+    past_grace = time.time() - (embed.REINDEX_LOCK_GRACE_S + 1)
+    os.utime(lock, (past_grace, past_grace))
     assert doctor._reindex_running() is False
     assert [f.code for f in doctor._check_vector_index(populated_vault)] == ["INDEX_OK"]
 

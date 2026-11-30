@@ -43,6 +43,27 @@ SLUG_FALLBACK = "untitled"
 # short enough to stay readable in `brain list`.
 SLUG_HASH_CHARS = 8
 
+# Longest slug, in bytes (slugs are ASCII, so bytes == chars). A filesystem name is
+# capped at 255 bytes and the longest name derived from a slug is `_atomic_write`'s
+# temp file, `<slug>.md.<pid>.<counter>.tmp` -- 26 bytes past the slug at worst.
+# An 800-char title used to raise ENAMETOOLONG out of `save_memory` (F42-79). NOT
+# lower: real memories already carry slugs of 80-101 chars, and a cap below them
+# would make a re-save of the same title miss its file and fork a near-duplicate.
+SLUG_MAX_BYTES = 200
+
+
+def _cap_slug(slug: str) -> str:
+    """`slug` unchanged when it fits; otherwise a prefix plus `-<hash of the whole slug>`.
+
+    Deterministic, so the same long title always maps to the same file, and the hash
+    covers the full slug, so two long titles that differ only past the cut differ.
+    """
+    if len(slug.encode("utf-8")) <= SLUG_MAX_BYTES:
+        return slug
+    digest = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:SLUG_HASH_CHARS]
+    head = slug[: SLUG_MAX_BYTES - SLUG_HASH_CHARS - 1].rstrip("-")
+    return f"{head}-{digest}"
+
 
 def slugify(text: str) -> str:
     """Filename stem for a memory title.
@@ -60,7 +81,7 @@ def slugify(text: str) -> str:
     ascii_text = unicodedata.normalize("NFKD", stripped).encode("ascii", "ignore").decode("ascii")
     slug = re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")
     if slug:
-        return slug
+        return _cap_slug(slug)
     if not stripped:
         return SLUG_FALLBACK
     digest = hashlib.sha1(unicodedata.normalize("NFC", stripped).encode("utf-8")).hexdigest()
@@ -281,18 +302,84 @@ def project_basename(project_cwd: str | None) -> str | None:
         return None
 
 
-def path_in_project(path: Path, project: str) -> bool:
-    """True when `path` lives under a `projects/<project>/` directory.
+_ENV_ROOT_CACHE: tuple[str, Path] | None = None
+
+
+def _env_brain_root() -> Path | None:
+    """`vault_root()` without the existence check or the raise, cached per BRAIN_VAULT.
+
+    For the path predicates below, which run once per file in index syncs and must
+    not stat the vault root (or raise) every time.
+    """
+    global _ENV_ROOT_CACHE
+    raw = os.environ.get("BRAIN_VAULT")
+    if not raw:
+        return None
+    if _ENV_ROOT_CACHE is None or _ENV_ROOT_CACHE[0] != raw:
+        try:
+            _ENV_ROOT_CACHE = (raw, Path(raw).expanduser().resolve() / "Brain")
+        except (OSError, RuntimeError, ValueError):
+            return None
+    return _ENV_ROOT_CACHE[1]
+
+
+def _rel_parts(path: Path | str, root: Path | None) -> tuple[tuple[str, ...] | None, bool]:
+    """(components, anchored): see `brain_rel_parts`. `anchored` is False only for the
+    no-vault-known fallback, whose components still carry the absolute prefix."""
+    p = Path(path)
+    if not p.is_absolute():
+        parts = p.parts
+        return (parts[1:] if parts and parts[0] == "Brain" else parts), True
+    if root is None:
+        root = _env_brain_root()
+        if root is None:
+            return p.parts, False
+    try:
+        return p.relative_to(root).parts, True
+    except ValueError:
+        pass
+    try:
+        rel = _comparable(p.resolve()).relative_to(_comparable(Path(root).resolve()))
+        return rel.parts, True
+    except (OSError, RuntimeError, ValueError):
+        return None, True
+
+
+def brain_rel_parts(path: Path | str, root: Path | None = None) -> tuple[str, ...] | None:
+    """`path`'s components relative to the Brain root, or None when it is not under it.
+
+    Every "which directory is this in" test must ask this, never `Path(p).parts`: an
+    absolute path's parts include wherever the vault happens to live, so a vault kept
+    under a folder named `archive`, `sessions` or `projects/<x>` made every file look
+    archived, like a checkpoint, or like part of project <x> (F42-76).
+
+    A relative path is taken as already relative to the vault (a leading `Brain`
+    component is dropped) or to the Brain root. An absolute path is made relative to
+    `root` (default: the BRAIN_VAULT root, resolved like `vault_root()`), resolving it
+    through `_comparable` when the plain form does not match. With no root known at
+    all (BRAIN_VAULT unset) the absolute parts are returned as they are -- the old
+    behaviour, for callers outside any vault context.
+    """
+    return _rel_parts(path, root)[0]
+
+
+def path_in_project(path: Path, project: str, root: Path | None = None) -> bool:
+    """True when `path` lives under the vault's `projects/<project>/` directory.
 
     Compares path *components*, never a substring like `/projects/X/` — that
     form silently never matches on Windows, where str(Path) uses backslashes
     (2026-07-28: `recall --project` returned nothing on Windows for notes that
-    were right there)."""
-    parts = path.parts
-    for i in range(len(parts) - 1):
-        if parts[i] == "projects" and parts[i + 1] == project:
-            return True
-    return False
+    were right there). Components relative to the Brain root (`brain_rel_parts`),
+    so a vault that itself lives under `.../projects/<project>/` does not put every
+    memory in that project."""
+    parts, anchored = _rel_parts(path, root)
+    if not parts:
+        return False
+    if anchored:
+        return len(parts) >= 2 and parts[0] == "projects" and parts[1] == project
+    # No vault root known: the legacy scan over every component.
+    return any(parts[i] == "projects" and parts[i + 1] == project
+               for i in range(len(parts) - 1))
 
 
 def _frontmatter(fields: dict) -> str:
@@ -409,14 +496,19 @@ class Memory:
             end = text.find("\n---", 3)
             if end != -1:
                 try:
-                    fm = yaml.safe_load(text[3:end]) or {}
+                    fm = yaml.safe_load(text[3:end])
+                except yaml.YAMLError:
+                    fm = None
+                # Only a mapping has fields. Frontmatter that parses to a list, a
+                # number or a string used to raise AttributeError on `.get` and take
+                # `brain list` and recall down with it (F42-73); such a file keeps
+                # the defaults and its whole text as body, like invalid YAML does.
+                if isinstance(fm, dict):
                     name = _fm_str(fm.get("name"), name)
                     description = _fm_str(fm.get("description"), "")
                     mtype = _fm_str(fm.get("type"), mtype)
                     machine = _fm_str(fm.get("machine"), "")
                     body = text[end + 4 :].lstrip()
-                except yaml.YAMLError:
-                    pass
         return cls(path=path, name=name, description=description, type=mtype,
                    body=body, machine=machine)
 
@@ -462,7 +554,21 @@ class SaveResult:
 VERSIONS_DIR = ("archive", "versions")
 VERSION_KEEP = 5
 
-_CLOSING_FENCE_RE = re.compile(r"^---[ \t]*$", re.MULTILINE)
+# `\r?` so a block whose lines still end in CRLF closes too; callers on the save path
+# normalise line endings first (`_lf`), this is the belt to those braces (F42-74).
+_CLOSING_FENCE_RE = re.compile(r"^---[ \t]*\r?$", re.MULTILINE)
+
+
+def _lf(text: str) -> str:
+    """`text` with CRLF and lone CR line endings turned into LF.
+
+    Every caller-supplied body passes through here on its way into the vault
+    (`_render_memory`, `write_checkpoint`). A CRLF body from a Windows client used to
+    defeat the closing-fence match, so its frontmatter was wrapped inside a second
+    block instead of merged, and its CRs reached disk although every write pins
+    LF newlines, which only governs the LFs Python itself writes (F42-74).
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _split_caller_frontmatter(content: str) -> tuple[dict, str] | None:
@@ -492,6 +598,7 @@ def _split_caller_frontmatter(content: str) -> tuple[dict, str] | None:
 
 def _render_memory(mtype: str, name: str, content: str, project: str | None) -> str:
     """The exact bytes a save writes: frontmatter (always ours) + body."""
+    content = _lf(content)
     split = _split_caller_frontmatter(content)
     if split is None:
         fields: dict = {}
@@ -681,8 +788,17 @@ def list_memories(mtype: str | None = None, project: str | None = None) -> list[
             candidates += list(proj_root.rglob("*.md"))
     candidates = [p for p in candidates if is_memory_path(p, root)]
     if project:
-        candidates = [p for p in candidates if path_in_project(p, project)]
-    return [Memory.from_file(p) for p in sorted(set(candidates))]
+        candidates = [p for p in candidates if path_in_project(p, project, root)]
+    out: list[Memory] = []
+    for p in sorted(set(candidates)):
+        try:
+            out.append(Memory.from_file(p))
+        except (OSError, ValueError):
+            # Same contract as search_memories: a file that vanished since the walk
+            # or is not UTF-8 (UnicodeDecodeError is a ValueError) costs one entry,
+            # not the whole listing (F42-73).
+            continue
+    return out
 
 
 def _ripgrep_argv(rg: str, query: str, root: Path) -> list[str]:
@@ -707,6 +823,10 @@ def _ripgrep_argv(rg: str, query: str, root: Path) -> list[str]:
     return [rg, "-c", "-i", "-F", "--type", "md", "-e", query, "--", str(root)]
 
 
+# Seconds before a ripgrep run is abandoned for the in-process scan.
+RIPGREP_TIMEOUT_S = 15
+
+
 def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
     """Literal (case-insensitive) matches -> occurrence count.
 
@@ -718,8 +838,13 @@ def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
     has, and ordering those hits by recency alone put "most recently touched file
     that mentions the word once" ahead of "file that is largely about the word".
     """
+    # An empty query "matches" every file: rg -F -e "" counts every line of the
+    # vault, and the fallback's `.count("")` is len+1 per file.
+    if not query or not query.strip():
+        return {}
     rg = shutil.which("rg")
     matches: dict[Path, int] = {}
+    fallback = not rg
     if rg:
         try:
             # ripgrep writes UTF-8. `text=True` alone decodes with the locale's
@@ -729,7 +854,7 @@ def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
             out = subprocess.run(
                 _ripgrep_argv(rg, query, root),
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                check=False,
+                check=False, timeout=RIPGREP_TIMEOUT_S,
             )
             for line in out.stdout.splitlines():
                 line = line.strip()
@@ -743,9 +868,15 @@ def _ripgrep_search(query: str, root: Path) -> dict[Path, int]:
                     matches[Path(path)] = int(count)
                 except ValueError:
                     matches[Path(path)] = 1
+        except subprocess.TimeoutExpired:
+            # A hung rg (a network-mounted vault, a stuck file) must not hang the
+            # recall, the hook or the MCP worker with it: degrade to the same
+            # in-process scan a machine without rg uses.
+            matches = {}
+            fallback = True
         except Exception:
             pass
-    else:
+    if fallback:
         q = query.lower()
         for p in root.rglob("*.md"):
             try:
@@ -830,8 +961,10 @@ def search_memories(query: str, mtype: str | None = None, project: str | None = 
                     continue
                 if not p.exists():
                     continue
-                if any(part in {"_setup", ".index", "archive"}
-                       for part in p.parts):
+                # The shared predicate, relative to the root: testing the absolute
+                # path's parts dropped every vector hit for a vault kept under a
+                # folder named `archive` (F42-76), as `_ripgrep_search` once did.
+                if not is_memory_path(p, root):
                     continue
                 ordered_paths.append(p)
                 seen.add(p)
@@ -1270,8 +1403,9 @@ def preload_mode(text: str, kind: str, filename: str | None = None) -> str:
         return "full"
     if kind == "user" and filename == USER_PROFILE_FILE:
         return "full"
-    split = _split_caller_frontmatter(text)
-    if split is not None and wants_full_preload(split[0]):
+    # Every leading block, not the outer one only: a legacy doubled-frontmatter file
+    # carries `preload: full` in its inner block (F42-79).
+    if wants_full_preload(peel_frontmatter(text)[0]):
         return "full"
     return "summary"
 
@@ -1567,9 +1701,10 @@ def collect_preload_candidates(project: str | None = None) -> dict:
             # A memory scoped to other machines or projects is left out before the
             # budget sees it, and is reported as scoped out rather than catalogued as
             # "did not fit": it is not something this session is missing.
-            split = _split_caller_frontmatter(content) if (machine_on or project_on) else None
-            if split is not None:
-                fm = split[0]
+            # `peel_frontmatter`, not the outer block alone: the 8 legacy files with
+            # two blocks carry `machines:`/`projects:` in the inner one (F42-79).
+            fm = peel_frontmatter(content)[0] if (machine_on or project_on) else None
+            if fm:
                 off_machine = machine_on and not applies_to_this_machine(fm)
                 off_project = project_on and not applies_to_project(fm, project)
                 if off_machine or off_project:
@@ -1797,7 +1932,28 @@ OVERVIEW_SOURCE_CANDIDATES = ("CLAUDE.md", "plan.md", "ROADMAP.md", "README.md")
 
 
 def ensure_project_overview_stub(project: str, project_cwd: str | Path | None) -> Path | None:
+    """`write_project_overview_stub`, then index the stub if this call wrote it.
+
+    The SessionStart hook's part 1 calls this; every other part calls the write alone
+    (see `write_project_overview_stub` for why). The upsert loads the embedding model,
+    so it stays a once-per-session job. Returns what the write returned.
+    """
+    written = write_project_overview_stub(project, project_cwd)
+    if written is not None:
+        _try_embed_upsert(written)
+    return written
+
+
+def write_project_overview_stub(project: str, project_cwd: str | Path | None) -> Path | None:
     """Write a minimal stub `projects/<project>/overview.md` if none exists.
+
+    Every SessionStart part calls this before it reads the bundle (F42-71). The parts
+    are separate processes started together, and an existing overview is a pinned item
+    that moves every packing boundary; when only part 1 wrote the stub, the parts that
+    read before it landed packed a different bundle, so boundary items were delivered
+    twice or by no part. The content is deterministic for a payload and the write is
+    atomic, so concurrent identical writes are harmless; an existing overview is never
+    replaced. No embed upsert here (see `ensure_project_overview_stub`).
 
     The stub has `stub: true` in frontmatter so the model (via the SessionStart
     bundle) and `brain_doctor` can tell it apart from a real, synthesized
@@ -1852,8 +2008,12 @@ def ensure_project_overview_stub(project: str, project_cwd: str | Path | None) -
     )
 
     overview.parent.mkdir(parents=True, exist_ok=True)
+    # Re-checked right before the write: the window is the content build above, in
+    # which a sibling part may have landed the same stub (harmless) or, far less
+    # likely, a real overview (which must survive).
+    if overview.exists():
+        return None
     _atomic_write(overview, content)
-    _try_embed_upsert(overview)
     return overview
 
 
@@ -1922,6 +2082,7 @@ def write_checkpoint(project: str, summary: str) -> Path:
     # mtime, never by parsing the name, so the suffix is safe to carry.
     machine = machine_name()
     path = _reserve_checkpoint_path(target, stamp, machine)
+    summary = _lf(summary)
     if not summary.lstrip().startswith("---"):
         summary = _frontmatter({
             "name": f"session checkpoint {stamp} ({machine})",
@@ -2064,6 +2225,8 @@ EXCLUDE_DIRS = frozenset({"archive", "_setup", ".index"})
 # being embedded *and* returned as recall hits — `activity.md` surfaced as the #3
 # result for "windows setup" once lexical hits stopped sorting last (2026-08-24).
 EXCLUDE_FILES = frozenset({"activity.md", "_index.md", "README.md"})
+_EXCLUDE_DIRS_FOLDED = frozenset(n.casefold() for n in EXCLUDE_DIRS)
+_EXCLUDE_FILES_FOLDED = frozenset(n.casefold() for n in EXCLUDE_FILES)
 
 
 def is_memory_path(path: Path, root: Path) -> bool:
@@ -2086,10 +2249,23 @@ def is_memory_path(path: Path, root: Path) -> bool:
         return False
     if not parts:
         return False
-    if any(part in EXCLUDE_DIRS for part in parts):
+    # Case-folded on both sides. `Path.resolve()` keeps the caller's spelling, and on
+    # a case-insensitive filesystem (APFS, NTFS) `Brain/ACTIVITY.md` IS the audit log
+    # and `Brain/Archive/versions/x.md` IS the archive store: matched exactly, both
+    # passed this predicate, so `brain forget` (pre-approved surface) deleted them
+    # (2026-11-30). Folding everywhere keeps list, recall, index and forget agreeing
+    # on every platform; a memory directory that differs from these only by case is
+    # not something the vault writes.
+    if any(part.casefold() in _EXCLUDE_DIRS_FOLDED for part in parts):
         return False
     name = parts[-1]
-    return name not in EXCLUDE_FILES and not name.startswith("_")
+    # Bookkeeping names are excluded at the Brain root only. Applied at any depth,
+    # they made a memory titled "activity" or "readme" (`user/activity.md`) invisible
+    # to list, recall and the index, and refused by `brain forget` (F42-75). The
+    # underscore rule stays depth-free: `_draft.md` is scaffolding anywhere.
+    if len(parts) == 1 and name.casefold() in _EXCLUDE_FILES_FOLDED:
+        return False
+    return not name.startswith("_")
 
 
 def iter_indexable_md(root: Path):
@@ -2101,14 +2277,18 @@ def iter_indexable_md(root: Path):
             yield p
 
 
-def is_session_path(path: Path) -> bool:
+def is_session_path(path: Path, root: Path | None = None) -> bool:
     """Path-only test for a session checkpoint.
 
     Path-based rather than frontmatter-based so callers that only hold a path
     (the embed index) classify a file identically to callers that hold a parsed
-    Memory (render's recall filter) without paying a file read.
+    Memory (render's recall filter) without paying a file read. Tests the
+    components *inside* the vault (`brain_rel_parts`): on the absolute path, a vault
+    kept under any folder named `sessions` made every memory a checkpoint (F42-76).
+    Pass `root` when the caller has it; otherwise BRAIN_VAULT's is used.
     """
-    return "sessions" in Path(path).parts
+    parts = brain_rel_parts(path, root)
+    return bool(parts) and "sessions" in parts
 
 
 def _read_frontmatter_head(path: Path) -> dict | None:
@@ -2254,9 +2434,10 @@ def forget_memory_archived(rel_or_abs_path: str) -> tuple[Path, Path]:
     # and `.index/embeddings.sqlite` — the table of contents, the audit log and the
     # vector index. The one predicate that says what a memory is decides here too,
     # so the deletable set can never drift from the listable set (F26, 2026-09-01).
-    # `_comparable` case-folds, and the predicate matches names exactly (`README.md`
-    # is excluded, `readme.md` is not), so take the tail of the *unfolded* resolved
-    # path — the same number of components — rather than the folded one.
+    # `_comparable` case-folds; take the tail of the *unfolded* resolved path (the
+    # same number of components) so `rel` keeps a real spelling for the index key
+    # and the versions directory. The predicate folds its exclusions itself, so a
+    # case-changed `ACTIVITY.md` or `Archive/...` is refused whatever the FS does.
     depth = len(resolved.relative_to(_comparable(root_real)).parts)
     rel = Path(*real_file.parts[-depth:])
     if rel.suffix.lower() != ".md" or not is_memory_path(root / rel, root):

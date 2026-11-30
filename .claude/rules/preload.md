@@ -36,7 +36,8 @@ changing anything a rule guards.
   doctor's `WEAK_DESCRIPTIONS`. `user/profile.md` and `preload: full` load whole; references
   are a last, summary-only section; `BRAIN_PRELOAD_SUMMARIES=0` restores. `_render_memory`
   writes `first_sentence(body)` as the default description. Leading frontmatter is peeled
-  repeatedly (`peel_frontmatter`), because 8 memories carry two blocks.
+  repeatedly (`peel_frontmatter`), because 8 memories carry two blocks; `preload_mode` and the
+  `machines:`/`projects:` scope check read the peeled (merged) fields too.
 - **`projects:` globs scope a global memory's preload to matching project names**, case-
   insensitive, failing open exactly like `machines:` (also when the session has no project);
   `BRAIN_PRELOAD_PROJECT_SCOPE=0` turns it off; both scopes must pass.
@@ -53,11 +54,14 @@ changing anything a rule guards.
 - **Writer-controlled single-line fields get `neutralize_line`, and the catalogue is fenced.**
   Names, paths, type, machine and doctor messages go through `vault.neutralize_line()` where
   they enter the payload (never on lookup keys or disk writes); "Saved but not loaded" renders
-  inside the fence. `test_trust_surfaces.py` walks every surface.
+  inside the fence. `test_trust_surfaces.py` walks every surface. Every vault-derived name
+  in a doctor finding goes through `doctor._name()` (a code span), and the banner opens with
+  `BANNER_NAMES_NOTE`.
 - **One hook command's `additionalContext` is capped at 10,000 chars; the preload is delivered
   in `vault.PRELOAD_PARTS` parts.** `PRELOAD_PARTS`, the entry count in both hook templates and
   `brain-launch.cmd` forwarding `%2..%9` must agree (`test_preload_parts.py`). Parts arrive in
-  any order and are self-describing; only part 1 runs doctor/stub/reindex; what doesn't fit is
+  any order and are self-describing; every part writes a missing overview stub before reading
+  (`write_project_overview_stub`), only part 1 runs doctor/stub-indexing/reindex; what doesn't fit is
   catalogued by name. No `--part` means the whole bundle.
 - **Global feedback fills before user memories** (project feedback → global feedback → user →
   reference summaries).

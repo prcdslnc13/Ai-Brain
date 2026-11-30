@@ -162,3 +162,46 @@ def test_the_helper_actually_applies_the_hardening() -> None:
               if isinstance(n, ast.FunctionDef) and n.name == "_run_git")
     dump = ast.dump(fn)
     assert "_GIT_HARDENING" in dump and "DEVNULL" in dump
+
+
+def _enclosing_functions(tree: ast.AST):
+    """Yield (node, enclosing function name) for every node in the tree."""
+    def visit(node: ast.AST, func: str):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func = node.name
+        yield node, func
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child, func)
+    yield from visit(tree, "<module>")
+
+
+def test_the_only_subprocess_call_in_doctor_is_inside_run_git() -> None:
+    """Catches `[shutil.which("git"), ...]` and any other argv `_git_argv_sites` cannot
+    see: if doctor has exactly one subprocess call, and it is `_run_git`'s, no other
+    process can be started from there."""
+    tree = ast.parse((REPO_ROOT / "mcp-server" / "brain_mcp" / "doctor.py").read_text(encoding="utf-8"))
+    calls = []
+    for node, func in _enclosing_functions(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
+            calls.append((node.lineno, node.func.attr, func))
+    assert calls, "doctor no longer runs git? update this test"
+    assert all(func == "_run_git" for _, _, func in calls), calls
+    assert len(calls) == 1, calls
+
+
+def test_nothing_resolves_git_through_which_outside_the_helper() -> None:
+    offenders = []
+    for path in _python_sources():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node, func in _enclosing_functions(tree):
+            if not (isinstance(node, ast.Call) and node.args):
+                continue
+            fn = node.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            arg = node.args[0]
+            if name == "which" and isinstance(arg, ast.Constant) and arg.value in ("git", "git.exe"):
+                if path.name == "doctor.py" and func == "_run_git":
+                    continue
+                offenders.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno} (in {func})")
+    assert not offenders, "which('git') outside doctor._run_git: " + ", ".join(offenders)

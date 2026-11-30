@@ -308,18 +308,24 @@ def _venv_is_healthy() -> bool:
 def ensure_venv(num: int, total: int) -> None:
     if _venv_is_healthy():
         return
+    # Everything that can refuse runs BEFORE the stale venv is removed: a failed
+    # interpreter lookup or a locked executable must leave the old venv in place,
+    # not a machine with no venv at all.
+    py = find_python3()
+    if not py:
+        die(f"no Python >= {MIN_PY[0]}.{MIN_PY[1]} found on PATH. Install it and re-run.")
     if VENV_DIR.exists():
+        refuse_if_locked(locked_venv_scripts())
         step(num, total, f"rebuilding stale venv at {VENV_DIR}")
         shutil.rmtree(VENV_DIR)
     else:
         step(num, total, f"creating Python venv at {VENV_DIR}")
-    py = find_python3()
-    if not py:
-        die(f"no Python >= {MIN_PY[0]}.{MIN_PY[1]} found on PATH. Install it and re-run.")
     res = subprocess.run(py + ["-m", "venv", str(VENV_DIR)], check=False)
     if res.returncode != 0:
         die(f"venv creation failed (exit {res.returncode})")
-    subprocess.run([str(VENV_PIP), "install", "--quiet", "--upgrade", "pip"], check=False)
+    # `python -m pip`, not pip.exe: on Windows pip.exe cannot replace itself.
+    subprocess.run([str(VENV_PY), "-m", "pip", "install", "--quiet", "--upgrade", "pip"],
+                   check=False)
 
 
 LOCKED_SCRIPTS_HINT = """  pip uninstalls brain_mcp before writing the replacement, so installing
@@ -357,6 +363,14 @@ def locked_venv_scripts():
     return locked
 
 
+def refuse_if_locked(locked) -> None:
+    """die(code=5) naming the Brain executables `locked_venv_scripts()` found, if any."""
+    if locked:
+        names = "".join("      " + p.name + "\n" for p in locked)
+        die("these Brain executables in the venv are in use by another process:\n"
+            + names + "\n" + LOCKED_SCRIPTS_HINT, code=5)
+
+
 def package_importable():
     """Does the venv still have a working brain_mcp? Asked from a foreign cwd.
 
@@ -379,11 +393,7 @@ def install_brain_mcp(num: int, total: int) -> None:
 
     # Refuse BEFORE touching anything. A refused install leaves a working Brain;
     # a half-done one leaves no Brain. See locked_venv_scripts().
-    locked = locked_venv_scripts()
-    if locked:
-        names = "".join("      " + p.name + "\n" for p in locked)
-        die("these Brain executables in the venv are in use by another process:\n"
-            + names + "\n" + LOCKED_SCRIPTS_HINT, code=5)
+    refuse_if_locked(locked_venv_scripts())
 
     # Two-step: `--force-reinstall --no-deps` catches local source edits (the
     # pyproject version doesn't bump on every edit, so pip would otherwise skip).
@@ -567,9 +577,9 @@ def render_agent_launcher(vault_root: Path) -> str:
         "second command (BatBadBut, CVE-2024-24576). Python receives argv already split,\n"
         "and nothing here reads it.\n"
         "\n"
-        "BRAIN_AGENT_SURFACE=1 makes the CLI refuse --file, --from-pi and --from-cherryd:\n"
-        "this invocation runs unattended, so it may not read arbitrary local files into the\n"
-        "vault. Operators run the venv's `brain` executable directly and keep the full CLI.\n"
+        "BRAIN_AGENT_SURFACE=1 makes the CLI refuse --file, --from-pi and --from-cherryd,\n"
+        "and `doctor --cwd`: this invocation runs unattended, so it may not read arbitrary\n"
+        "local files into the vault or point doctor's git calls at another directory. Operators run the venv's `brain` executable directly and keep the full CLI.\n"
         '"""\n'
         "import os\n"
         "\n"

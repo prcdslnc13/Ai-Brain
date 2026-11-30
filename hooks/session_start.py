@@ -11,8 +11,9 @@ model never reads — which for a 44 KB bundle meant no session since 2026-08-06
 had received a single user memory or feedback rule. So settings.json registers
 `vault.PRELOAD_PARTS` entries for this event, each invoking this script with
 `--part I --parts N`, and each emits one part of `brain_prep.render_parts`. Only
-part 1 runs the doctor, writes the overview stub and kicks the reindex — those
-are once-per-session jobs, and the banner belongs at the top of part 1. With no
+part 1 runs the doctor, indexes a new overview stub and kicks the reindex — those
+are once-per-session jobs, and the banner belongs at the top of part 1. Every part
+writes a missing overview stub before reading, so all parts pack the same bundle. With no
 `--part` argument the whole bundle is emitted as one document, as before.
 """
 
@@ -95,14 +96,25 @@ def main(argv: list[str] | None = None) -> None:
             _emit(_import_failure_banner("brain_mcp", e))
         sys.exit(0)
 
+    # Every part makes sure the overview stub exists BEFORE it reads the bundle
+    # (F42-71). The parts are separate processes started together; an overview is a
+    # pinned item that shifts every packing boundary, so a part that read before
+    # part 1's stub landed packed a different bundle and boundary items were
+    # delivered twice or not at all. The write is deterministic, atomic and never
+    # replaces an existing overview; only part 1 also indexes the stub (a model
+    # load), inside `ensure_project_overview_stub`.
+    if project:
+        try:
+            if first:
+                vault.ensure_project_overview_stub(project, project_cwd)
+            else:
+                vault.write_project_overview_stub(project, project_cwd)
+        except Exception as e:
+            sys.stderr.write(f"brain session_start stub: {e}\n")
+
     banner = ""
     bundle_cache: dict = {}
     if first:
-        if project:
-            try:
-                vault.ensure_project_overview_stub(project, project_cwd)
-            except Exception as e:
-                sys.stderr.write(f"brain session_start stub: {e}\n")
         try:
             findings = doctor.check(project, project_cwd, bundle_cache=bundle_cache)
             banner = doctor.render_banner(findings, min_severity="warn")

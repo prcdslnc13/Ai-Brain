@@ -242,7 +242,8 @@ def test_check_stashes_the_bundles_it_built(populated_vault: Path):
 
 
 @pytest.mark.parametrize("fm, reason", [
-    ("---\nname: x\ntype: [user]\n---\n\nbody\n", "type is ['user']"),
+    # The declared type is writer-controlled text, so it is a backticked name (S4 follow-up).
+    ("---\nname: x\ntype: [user]\n---\n\nbody\n", "type is `['user']`"),
     ("---\n- just\n- a list\n---\n\nbody\n", "not a mapping"),
 ])
 def test_frontmatter_check_reports_odd_yaml_instead_of_raising(vault_dir: Path, fm: str, reason: str):

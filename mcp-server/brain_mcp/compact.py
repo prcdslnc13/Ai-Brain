@@ -189,7 +189,7 @@ def _existing_sources(target: Path) -> set[str]:
         return set()
     try:
         text = target.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):  # ValueError: UnicodeDecodeError on a non-UTF-8 file
         return set()
     return {name for name, _ in _sections(text)}
 
@@ -203,7 +203,7 @@ def _units(src: Path, split: bool) -> list[tuple[str, str]] | None:
     """
     try:
         text = src.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):  # unreadable or not UTF-8: left in place, untouched
         return None
     if split:
         found = _sections(text)
@@ -255,7 +255,7 @@ def _backfill_frontmatter(rollup_dir: Path, project: str, kind: str, dry_run: bo
             continue
         try:
             text = f.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, ValueError):
             continue
         if text.startswith("---"):
             continue
@@ -283,7 +283,19 @@ def _merge(target: Path, sources: list[Path], dry_run: bool, project: str, kind:
     in place as raw preload candidates forever.
     """
     result = _Merge()
-    already = _existing_sources(target)
+    # Read the target once, up front. If it exists but cannot be read, merging would
+    # either overwrite a bucket we could not see (losing what it holds) or treat every
+    # source as new; so skip this merge entirely, absorb nothing, and say so. The
+    # sources stay where they are for the next run.
+    prior_text: str | None = None
+    if target.exists():
+        try:
+            prior_text = target.read_text(encoding="utf-8")
+        except (OSError, ValueError) as e:
+            print(f"brain-compact: cannot read existing {target} ({e}); "
+                  f"skipping this merge and leaving its sources in place", file=sys.stderr)
+            return result
+    already = {name for name, _ in _sections(prior_text)} if prior_text is not None else set()
     parts: list[str] = []
     for src in sorted(sources, key=lambda p: p.name):
         units = _units(src, split)
@@ -304,8 +316,8 @@ def _merge(target: Path, sources: list[Path], dry_run: bool, project: str, kind:
         return result
     target.parent.mkdir(parents=True, exist_ok=True)
     body = "\n".join(parts)
-    if target.exists():
-        prior = target.read_text(encoding="utf-8").rstrip("\n")
+    if prior_text is not None:
+        prior = prior_text.rstrip("\n")
         text = f"{prior}\n\n{body}"
     else:
         text = _rollup_frontmatter(target, project, kind) + body
