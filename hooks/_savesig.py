@@ -104,6 +104,14 @@ _EMPHASIS_STRIP_PATTERNS = (
     # Underscore italic only when the span contains whitespace — avoids stripping
     # code identifiers like `is_save_promise` or `BRAIN_STOP_GATE`.
     re.compile(r"_[^_\n]{0,200}\s[^_\n]{0,200}_"),
+    # Double-quoted spans, straight and curly: a phrase handed to someone else to
+    # say is not the assistant's own commitment. On 2026-11-30 the gate blocked a
+    # turn whose message told the user to ask agy to reply "I'll save this to the
+    # brain". An opening quote must not follow a word character and a closing one
+    # must not precede one, so an inch mark (`5" wide`) cannot open a span that
+    # swallows a real promise after it. Apostrophes are never quotes here: "I'll".
+    re.compile(r'(?<!\w)"[^"\n]{1,300}"(?!\w)'),
+    re.compile(r"(?<!\w)“[^”\n]{1,300}”(?!\w)"),
 )
 
 

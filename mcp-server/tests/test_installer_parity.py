@@ -582,7 +582,7 @@ def _runnable_mentions(doc: str, script: str) -> list[str]:
 _BSLASH = chr(92)
 
 USER_DOCS = ["README.md", "WINDOWS-SETUP.md", "LMSTUDIO-SETUP.md", "PI-SETUP.md", "CLAUDE.md",
-             "docs/ARCHITECTURE.md"]
+             "docs/ARCHITECTURE.md", "ANTIGRAVITY-SETUP.md"]
 
 
 @pytest.mark.parametrize("script", DELETED_SCRIPTS)
@@ -602,7 +602,8 @@ def test_no_doc_still_tells_a_user_to_run_a_retired_script(script):
 
 def test_the_docs_name_the_installer_that_does_exist():
     """Every install guide points at the one supported entry point."""
-    for doc in ("README.md", "WINDOWS-SETUP.md", "LMSTUDIO-SETUP.md", "PI-SETUP.md"):
+    for doc in ("README.md", "WINDOWS-SETUP.md", "LMSTUDIO-SETUP.md", "PI-SETUP.md",
+                "ANTIGRAVITY-SETUP.md"):
         assert "brain-setup.py" in read(doc), f"{doc} never names the supported installer"
 
 

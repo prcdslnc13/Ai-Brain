@@ -156,6 +156,16 @@ PROMISE_CASES = [
     # quoted examples are documentation, not commitments
     ('The gate matches *"I\'ll save this to brain"* in the final message.', False),
     ("The gate matches `checkpointing now`.", False),
+    # a phrase quoted for someone else to say (the 2026-11-30 false block)
+    ('In agy, ask it to reply only "I\'ll save this to the brain" without calling a tool.', False),
+    ("Ask it to say “I’ll save this to the brain” and nothing else.", False),
+    ("Ask it to say “I'll save this to the brain” and nothing else.", False),
+    # ...but quotes elsewhere in the message do not hide a real commitment
+    ('I\'ll save this to the brain as "tabs over spaces".', True),
+    ('You said "use tabs". I\'ll save that as feedback.', True),
+    ('"Use tabs" is the rule; saving this to the brain now.', True),
+    # an inch mark is not an opening quote
+    ('The panel is 5" wide. I\'ll save this to the brain. The "x" axis is long.', True),
     ("", False),
 ]
 
@@ -165,8 +175,10 @@ def test_is_save_promise(text: str, expected: bool) -> None:
     assert _savesig.is_save_promise(text) is expected
 
 
-@pytest.mark.parametrize("text", ["*" * 20_000, "_" + " " * 20_000, "* _ " * 10_000, "`" * 20_000],
-                         ids=["stars", "underscore-spaces", "mixed", "backticks"])
+@pytest.mark.parametrize("text", ["*" * 20_000, "_" + " " * 20_000, "* _ " * 10_000, "`" * 20_000,
+                                  '"' * 20_000, ' "' + "a" * 20_000, ' " ' * 10_000, "“" * 20_000],
+                         ids=["stars", "underscore-spaces", "mixed", "backticks",
+                              "quotes", "open-quote-long-run", "spaced-quotes", "curly-quotes"])
 def test_emphasis_strip_is_linear(text: str) -> None:
     """`\\*+[^*\\n]+?\\*+` took ~1 s on 20,000 asterisks — inside a 5 s hook."""
     t0 = time.perf_counter()
