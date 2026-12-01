@@ -6,12 +6,15 @@ histories in `docs/GOTCHAS.md`. Moved out of `CLAUDE.md` on 2026-10-01.
 
 The moving parts fit together as follows:
 
-- **`mcp-server/`** — the `brain_mcp` Python package with two thin frontends over one core:
+- **`mcp-server/`** — the `brain_mcp` Python package with thin frontends over one core:
   - **`brain_mcp/cli.py`** → the `brain` console script, the **primary interface**. Claude Code
     (via the brain skill + global CLAUDE.md) and pi run `brain recall|save|list|forget|checkpoint|
     stats|reindex|doctor` through their shell tool. Costs no context tokens until invoked.
   - **`pi/extensions/brain.ts`** → the third frontend: a pi (pi.dev) extension that shells
     out to the same CLI. See below.
+  - **The Antigravity plugin** → the fourth frontend: the installer renders
+    `templates/antigravity/` into an `agy` plugin whose MCP server is `brain_mcp/server.py`
+    and whose hooks are `antigravity/hooks/`. See below.
   - **`brain_mcp/server.py`** → stdio MCP server exposing the same operations as typed tools
     (`brain_session_start`, `brain_recall`, `brain_save`, `brain_list`, `brain_forget`,
     `brain_checkpoint`, `brain_stats`, `brain_doctor`) for MCP clients: LMStudio, MCP-aware
@@ -46,8 +49,11 @@ The moving parts fit together as follows:
     likely died before checkpointing — reads `project_cwd` from the hook payload, disable with
     `BRAIN_STALE_CHECK=0`), `PROMISE_GAP` (recent turns promised saves without fulfilling
     them), `BUNDLE_SATURATED` and `OVERSIZED_MEMORIES` (below), plus `INDEX_STALE`
-    (vector-index backlog) and `INDEX_RECIPE_STALE` (index built by a superseded
-    embedding recipe) — see the recall-sync gotchas. Surfacing these at the top of the
+    (vector-index backlog), `INDEX_RECIPE_STALE` (index built by a superseded
+    embedding recipe) and `INDEX_MALFORMED_ROWS` (warn: vector rows with a wrong blob length;
+    recall skips them, so those memories are found only by the lexical leg, and
+    `brain reindex` alone does not replace them — the hint says to delete
+    `.index/embeddings.sqlite` and rebuild with `brain reindex`) — see the recall-sync gotchas. Surfacing these at the top of the
     session forces reconstruction instead of silent context loss.
 
     Doctor also runs three **corpus-hygiene checks** (added 2026-08-06 after a manual dedup
@@ -149,6 +155,33 @@ The moving parts fit together as follows:
     holds the table. `BRAIN_CMD` is only honoured when it is a bare path — in the Claude Code
     templates it is a shell string, and `pi.exec` spawns without a shell.
 
+- **The Antigravity CLI (`agy`) plugin** — the Brain as a plugin for Google's Antigravity CLI.
+  `brain-setup.py --with-antigravity` renders `templates/antigravity/` (`plugin.json`,
+  `mcp_config.json`, `hooks.json` or the Windows `hooks.win.json`, `rules/AGENTS.md`,
+  `skills/brain/SKILL.md`) into `<antigravity config>/plugins/ai-brain/` and merges seven
+  `mcp(ai-brain_brain/brain_*)` allow rules into the CLI's `settings.json`. The hook scripts
+  stay in the repo (`antigravity/hooks/`) and are referenced by absolute path, like `hooks/*.py`.
+  The measured contract (payload keys, the 49 KB per-message cap, the Stop loop guard,
+  permission rules) is in `ANTIGRAVITY-CLI-PLAN.md`; the user guide is `ANTIGRAVITY-SETUP.md`.
+  Why it differs from the other frontends:
+  - **MCP, not the CLI.** agy plugins carry an MCP server, so the model calls `brain_*` tools
+    rather than a shell command. The allow list is derived from `AGENT_SUBCOMMANDS`, never
+    redeclared, and `brain_session_start` is deliberately not on it.
+  - **No compaction or exit event.** The `Stop` hook writes the checkpoint, on a cadence
+    (`BRAIN_AGY_CHECKPOINT_EVERY`, default 3), through the shared
+    `transcript.checkpoint_antigravity` (`brain checkpoint <project> --from-antigravity`),
+    deduplicated on the last `step_index`. A conversation shorter than the cadence is never
+    checkpointed.
+  - **The hooks are adapters.** They reuse `hooks/_common.py` and `hooks/_savesig.py`, print
+    exactly one JSON object and exit 0 whatever happens, and read the turn from the transcript
+    because the Stop payload carries no response text. The gate continues only on
+    `executionNum == 0`. The preload goes out as up to 8 `injectSteps`, each capped at 40,000
+    UTF-8 bytes.
+  - **The plugin directory is claimed by a sidecar** (`.managed-by-ai-brain.json`), since JSON
+    cannot carry the managed marker; an unmarked `ai-brain` directory is refused.
+  - Rules that matter are in `.claude/rules/installers.md` and
+    `.claude/rules/hooks-and-frontends.md`, with their histories in `docs/GOTCHAS.md`.
+
 - **`templates/`**:
   - `global-CLAUDE.md` — the load-bearing proactive-memory directives. Copied to
     `~/.claude-*/CLAUDE.md` by setup with `__BRAIN_VAULT__` and `__BRAIN_CMD__` (the full CLI
@@ -161,6 +194,8 @@ The moving parts fit together as follows:
     global-CLAUDE.md; the skill holds the how.
   - `AGENTS-brain.md` — the Brain snippet for AGENTS.md-style agents (pi). Manually rendered by
     the user per `PI-SETUP.md` (setup scripts don't know about pi installs).
+  - `antigravity/` — the Antigravity plugin templates, rendered by `brain-setup.py
+    --with-antigravity` (see above).
 
 - **`brain_settings_merge.py`** (repo root) — the ONE settings.json merge/prune, shared by
   `brain-setup.py` and `brain-uninstall.py`, which import it (2026-08-25). Its `merge`/`prune`
@@ -251,11 +286,13 @@ The moving parts fit together as follows:
   globs `sessions/*.md` non-recursively, so anything moved into a subdirectory becomes
   invisible to the preload, which is exactly the intent.
 
-- **`WINDOWS-SETUP.md`, `LMSTUDIO-SETUP.md`, `PI-SETUP.md`, `LOCAL-HARNESS-SETUP.md`** —
+- **`WINDOWS-SETUP.md`, `LMSTUDIO-SETUP.md`, `PI-SETUP.md`, `LOCAL-HARNESS-SETUP.md`,
+  `ANTIGRAVITY-SETUP.md`** —
   user-facing install guides for the Windows bring-up, the LMStudio MCP registration, the pi
-  (pi.dev) CLI wiring, and llama.cpp/cherryd (bundle sizing plus timer-driven checkpoints for
-  harnesses with no hooks). Keep these in sync with `brain-setup.py`, the MCP server
-  command/env contract, the `brain` CLI surface, and `brain_mcp/transcript.py` respectively.
+  (pi.dev) CLI wiring, llama.cpp/cherryd (bundle sizing plus timer-driven checkpoints for
+  harnesses with no hooks), and the Antigravity CLI plugin. Keep these in sync with
+  `brain-setup.py`, the MCP server command/env contract, the `brain` CLI surface,
+  `brain_mcp/transcript.py`, and the `--with-antigravity` flags and hook knobs respectively.
 
 ## Why the pi typecheck is required
 

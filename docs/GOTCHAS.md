@@ -1557,3 +1557,20 @@ one to pick, and a new project keeps the spelling it was given. It never raises,
 it runs inside hooks. `test_project_name_case.py` walks every writer and reader with a
 mis-cased name and pins, by AST, that each function taking a `project` either calls it
 or is on a reviewed list of delegates.
+
+### A save phrase in double quotes is not a promise (2026-11-30)
+
+**A save phrase in double quotes is not a promise (2026-11-30).** `is_save_promise`
+already stripped backtick spans and asterisk or underscore emphasis before matching,
+so documentation that quotes the gate's own phrases would not trip it. Plain double
+quotes were not stripped. A message that told the user what to type into agy to test
+the gate, with the save phrase in double quotes, was read as the assistant's own
+commitment and the Stop hook blocked the turn.
+
+Double-quoted spans, straight and curly, are now stripped as well. An opening quote
+must not follow a word character and a closing one must not precede one, so an inch
+mark cannot open a span that swallows a real promise later in the message; spans are
+bounded at 300 characters and stay on one line, which keeps the strip linear
+(`test_emphasis_strip_is_linear` covers quote runs). Apostrophes are never treated as
+quotes, since every contraction in a real promise has one. A promise outside the
+quotes still matches when the same message also quotes something.

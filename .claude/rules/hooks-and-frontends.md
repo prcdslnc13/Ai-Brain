@@ -48,7 +48,7 @@ changing anything a rule guards.
   turn's user-message timestamp for the payload's `session_id`, plus structured
   `brain_save`/`brain_checkpoint` tool_use blocks. `test_save_events.py` fails the build if
   `stop.py` looks at a `"Bash"` command again. Promise patterns require a Brain noun;
-  emphasis-strip regexes are bounded; `re=Y` rows supersede the row before them;
+  emphasis-strip regexes are bounded, and double-quoted spans are stripped too (a phrase quoted for someone else to say is not a commitment); `re=Y` rows supersede the row before them;
   `transcript.SYSTEM_TURN_PREFIXES` is the one list of system-turn markers, and `sig` is
   computed on `user_authored_text()`, never the raw entry.
 - **MCP tools run in a worker thread, one at a time, and nothing in a tool may wait on

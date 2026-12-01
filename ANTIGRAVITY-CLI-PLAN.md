@@ -54,8 +54,8 @@ fence section and is covered by `test_trust_boundary.py`.
 - **Use `transcript_full.jsonl`.** `transcript.jsonl` beside it clips `content` at about 4 KB
   (`truncated_fields`). The hook payload's `transcriptPath` already points at the full file.
 
-Not yet probed: whether the Stop loop guard behaves the same in an interactive session as in
-`agy -p`; anything on Windows.
+Probed later: the Stop loop guard behaves the same in an interactive session as in `agy -p`
+(see the live check below). Not probed: anything on Windows.
 
 ## Goal
 
@@ -122,8 +122,8 @@ Each ends in something testable; the plan is revised after each before the next 
 
 - **M0, probe. Done 2026-11-30.** Findings are the table above. Probe files:
   scratch only, not kept in the repo.
-- **M0b, remaining probes. Done 2026-11-30**, except the Stop guard in an interactive session,
-  which needs Joe at a terminal.
+- **M0b, remaining probes. Done 2026-11-30**, including the Stop guard in an interactive
+  session (live check below).
 - **M1, core. Done 2026-11-30.** `parse_antigravity_transcript`, `checkpoint_antigravity`,
   `brain checkpoint <project> --from-antigravity`, gated on the agent surface. Fixtures are
   trimmed, scrubbed copies of the probe transcripts.
@@ -137,10 +137,18 @@ Each ends in something testable; the plan is revised after each before the next 
   `agy -p`): the preload arrived and was quoted back; a stated preference was nudged and saved
   through `brain_save`; the `activity.md` row was written with account `antigravity`; a promised
   but unmade save was caught by the Stop gate once, the model then saved, and the gate did not
-  loop. Not exercised live: the cadence checkpoint (needs three turns in one conversation), an
-  interactive session, the real install path under `~/.gemini`, Windows.
-- **M4, docs. Not started.** `ANTIGRAVITY-SETUP.md`, `CLAUDE.md` and `docs/ARCHITECTURE.md`
-  updates (four frontends).
+  loop.
+- **Live check on macOS, later 2026-11-30** (the real installer with `--with-antigravity`, the
+  real install path under `~/.gemini`): `agy plugin list` showed `ai-brain` enabled with 1 skill,
+  1 rule, 1 MCP server and 1 hook; in `agy -p` and an interactive session the preload arrived and
+  `brain_stats`, `brain_recall` and `brain_save` worked; a stated preference was nudged and
+  saved; one `activity.md` row per turn was written under account `antigravity`; a checkpoint
+  was written on the third turn of an interactive session and not on the fourth; a
+  promised-but-unmade save was caught by the Stop gate once and then saved, without looping, in
+  print mode and interactive. Not exercised live: Windows, Linux.
+- **M4, docs. Done 2026-11-30.** `ANTIGRAVITY-SETUP.md` (user guide), `CLAUDE.md` and
+  `docs/ARCHITECTURE.md` (four frontends, the Antigravity section, `INDEX_MALFORMED_ROWS`),
+  and a README entry.
 
 ## Found along the way
 
@@ -162,6 +170,5 @@ Each ends in something testable; the plan is revised after each before the next 
    Claude Code install is per config dir, not per project.
 3. **Does Gemini CLI itself still need support?** If so it is a separate frontend with its own
    contract; this plan does not cover it.
-4. **Order against the reinstall.** PR #66 is not merged, so a reinstall today installs the old
-   code. This work should branch from the PR #66 branch (it touches `RESTRICTED_OPTIONS` and the
-   classified-options test).
+4. **Order against the reinstall.** Resolved: PR #66 has since merged, so a reinstall installs
+   the code this work builds on.

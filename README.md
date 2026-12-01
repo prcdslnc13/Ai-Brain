@@ -239,6 +239,10 @@ machines just churns disk and bandwidth. The archive is large but rarely read.
   which preloads the bundle, registers five `brain_*` tools, and checkpoints on compaction, on a
   turn cadence, and at shutdown — the three things that otherwise depend on the model
   volunteering. See `PI-SETUP.md`.
+- **Antigravity CLI (`agy`)**: `brain-setup.py --with-antigravity` installs an `ai-brain` plugin
+  (MCP server, hooks, rules, skill) and pre-approves its `brain_*` tools, so `agy` sessions get
+  the preload, the save nudge, the stop gate and automatic checkpoints (every third turn, since
+  `agy` has no compaction or exit event). See `ANTIGRAVITY-SETUP.md`.
 - **LMStudio**: register the MCP server in LMStudio's settings (see `LMSTUDIO-SETUP.md`):
   - command: `~/src/Ai-Brain/mcp-server/.venv/bin/python`
   - args: `-m brain_mcp`

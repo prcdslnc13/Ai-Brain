@@ -17,7 +17,7 @@ point — each side has the sync mechanism that suits it.
 
 ## Architecture
 
-One core package, three frontends over it, a set of Claude Code hooks, and one installer.
+One core package, four frontends over it, a set of Claude Code hooks, and one installer.
 `docs/ARCHITECTURE.md` describes each part and the history behind it; read a component's
 section there before changing it.
 
@@ -27,20 +27,24 @@ section there before changing it.
   (checkpoint parsing and rendering, shared by the hooks and the hookless harnesses), and
   `compact.py` (`brain-compact`). Everything reads `BRAIN_VAULT` and works inside
   `$BRAIN_VAULT/Brain/`.
-- **Three frontends over that core:** `cli.py` (the `brain` command, the primary interface, run
+- **Four frontends over that core:** `cli.py` (the `brain` command, the primary interface, run
   through each harness's shell tool), `server.py` (a stdio MCP server for LM Studio and other MCP
-  clients, or Claude Code with `--with-mcp`), and `pi/extensions/brain.ts` (the pi extension,
-  which shells out to the CLI). All three are in regular use: simplify by sharing code between
-  them, never by dropping one.
+  clients, or Claude Code with `--with-mcp`), `pi/extensions/brain.ts` (the pi extension,
+  which shells out to the CLI), and the Antigravity CLI plugin (`agy`: `templates/antigravity/`
+  rendered by the installer, plus the hooks in `antigravity/hooks/`; the model reaches the
+  Brain through `server.py`). All four are in regular use: simplify by sharing
+  code between them, never by dropping one.
 - **`hooks/`**, wired into Claude Code by `settings.json`: `session_start.py` preloads the bundle
   in `vault.PRELOAD_PARTS` parts and prepends doctor's `## Brain Health` banner;
   `subagent_start.py` injects a slim bundle into subagents; `pre_compact.py` and
   `session_end.py` write structural checkpoints; `stop.py` blocks a turn that promised a save
   it never made and appends the `activity.md` audit row; `user_prompt_submit.py` nudges on save
-  signals.
+  signals. `antigravity/hooks/` holds the Antigravity counterparts (`session_start.py`,
+  `pre_invocation.py`, `stop.py`, which also writes the cadence checkpoint `agy` has no exit
+  event for), thin adapters over `hooks/_common.py` and `hooks/_savesig.py`.
 - **`templates/`**: `global-CLAUDE.md` (the proactive-memory directives installed as each config
   dir's `CLAUDE.md`, and the biggest behavioural tunable), the two hook templates, the `brain`
-  skill, and `AGENTS-brain.md` for pi.
+  skill, `AGENTS-brain.md` for pi, and `antigravity/` (the plugin the installer renders for `agy`).
 - **Install:** `brain-setup.py` is the only installer, on every platform (ROADMAP 3G retired the
   platform scripts; do not add one back). `brain-uninstall.py` is its inverse, and
   `brain_settings_merge.py` is the one `settings.json` merge both use. `brain-setup.py` must run
@@ -48,6 +52,9 @@ section there before changing it.
 - **Guides:** `WINDOWS-SETUP.md`, `LMSTUDIO-SETUP.md`, `PI-SETUP.md` and
   `LOCAL-HARNESS-SETUP.md` are for users. Keep them in sync with `brain-setup.py`, the MCP
   server's env contract, the `brain` CLI, and `transcript.py` respectively.
+  `ANTIGRAVITY-SETUP.md` must track the `--with-antigravity` flags, exit codes and written files
+  of `brain-setup.py` and `brain-uninstall.py`, the allow-rule list in `brain_settings_merge.py`,
+  and the `BRAIN_*` knobs the `antigravity/hooks/` scripts read.
 
 ## Common commands
 
@@ -59,6 +66,9 @@ section there before changing it.
 python3 ~/src/Ai-Brain/brain-setup.py --non-interactive \
     --vault ~/Vaults/Ai-Brain \
     --claude-dir ~/.claude-personal --claude-dir ~/.claude-work
+
+# ...or add the Antigravity CLI plugin (--claude-dir becomes optional with --non-interactive).
+python3 ~/src/Ai-Brain/brain-setup.py --non-interactive --vault ~/Vaults/Ai-Brain --with-antigravity
 
 # ...or run it with no arguments for the interactive wizard.
 python3 ~/src/Ai-Brain/brain-setup.py
