@@ -1536,3 +1536,24 @@ transcript: `USER_INPUT` steps after the `step_index` that `checkpoint_antigravi
 turns, and an unchanged conversation writes nothing. Each checkpoint is a new timestamped
 file, as pi's cadence checkpoints are. A conversation shorter than the cadence is never
 checkpointed, since there is no exit event to catch the tail.
+
+### A project name is the vault's spelling of it, not the caller's (2026-11-30)
+
+**A project name is the vault's spelling of it, not the caller's (2026-11-30).** A
+project is keyed by its directory name, which usually comes from a working directory.
+macOS and Windows open `/src/Ai-brain` for a directory named `Ai-Brain`, and
+`Path.resolve()` keeps the spelling the caller typed. An agy session started from the
+lower-case path wrote `Ai-brain` into four `activity.md` rows and a checkpoint header
+while the project everywhere else was `Ai-Brain`. On that Mac the checkpoint still
+landed in the right folder, because the disk ignores case; on a case-sensitive machine
+the same slip (or `--project ai-brain`) makes a second project directory, which a Mac
+syncing the vault cannot hold beside the first.
+
+`vault.canonical_project_name()` returns the existing directory's name when exactly one
+differs only by case. It reads the directory listing: `exists()` says yes to any
+spelling on a case-insensitive disk, so it cannot tell which spelling is the real one.
+An exact match always wins, two case-variants are left alone because there is no right
+one to pick, and a new project keeps the spelling it was given. It never raises, since
+it runs inside hooks. `test_project_name_case.py` walks every writer and reader with a
+mis-cased name and pins, by AST, that each function taking a `project` either calls it
+or is on a reviewed list of delegates.
