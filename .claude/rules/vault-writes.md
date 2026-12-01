@@ -68,3 +68,8 @@ changing anything a rule guards.
 - **A project may not be named after a bookkeeping directory** (`EXCLUDE_DIRS`, any case):
   `validate_project_name` refuses `Archive`, `.Index`, `_SETUP`, since `is_memory_path` would
   hide everything saved there; `project_basename` turns such a cwd into no project.
+- **A project name is the vault's spelling of it, not the caller's.**
+  `vault.canonical_project_name()` maps a name that differs only by case from exactly one
+  existing project directory onto that directory's name; `project_basename`, `project_dir` and
+  every reader/writer that takes a project go through it. It compares against the directory
+  listing, never `exists()`. An exact match wins; two case-variants are left alone.

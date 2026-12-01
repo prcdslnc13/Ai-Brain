@@ -264,6 +264,37 @@ def projects_root(root: Path | None = None) -> Path:
     return (root if root is not None else vault_root()) / "projects"
 
 
+def canonical_project_name(project: str, root: Path | None = None) -> str:
+    """The spelling of `project` that the vault already uses, else `project` itself.
+
+    A project is keyed by its directory name, and that name usually comes from a
+    working directory. macOS and Windows open `/src/Ai-brain` for a directory named
+    `Ai-Brain`, and `Path.resolve()` keeps the spelling the caller typed, so one
+    project could be written as `Ai-brain` in audit rows and checkpoint headers and
+    as `Ai-Brain` everywhere else (seen 2026-11-30, an agy session started from the
+    lower-case path). On a case-sensitive machine the same slip creates a second
+    project directory that a Mac syncing the vault cannot hold beside the first.
+
+    So: when no project directory has exactly this name and exactly ONE differs only
+    by case, that one's name is returned. An exact match always wins, two or more
+    case-variants are left alone (there is no right answer to pick), and a new
+    project keeps the spelling it was given. Compared against the directory listing,
+    never `exists()`, which answers yes for any spelling on a case-insensitive disk.
+    Never raises: this runs inside hooks.
+    """
+    if not isinstance(project, str) or not project:
+        return project
+    try:
+        names = [e.name for e in os.scandir(projects_root(root)) if e.is_dir()]
+    except (OSError, RuntimeError):
+        return project
+    if project in names:
+        return project
+    folded = project.casefold()
+    matches = [n for n in names if n.casefold() == folded]
+    return matches[0] if len(matches) == 1 else project
+
+
 def project_dir(project: str, *parts: str, root: Path | None = None) -> Path:
     r"""Validated `Brain/projects/<project>/<parts...>`.
 
@@ -274,7 +305,7 @@ def project_dir(project: str, *parts: str, root: Path | None = None) -> Path:
     loosens the character rules, or a project directory symlinked out of the vault.
     """
     base = projects_root(root)
-    path = base.joinpath(validate_project_name(project), *parts)
+    path = base.joinpath(canonical_project_name(validate_project_name(project), root), *parts)
     try:
         resolved = _comparable(path.resolve())
         resolved_base = _comparable(base.resolve())
@@ -308,7 +339,7 @@ def project_basename(project_cwd: str | None) -> str | None:
     if not name:
         return None
     try:
-        return validate_project_name(name)
+        return canonical_project_name(validate_project_name(name))
     except ProjectNameError:
         return None
 
@@ -750,6 +781,8 @@ def save_memory(mtype: str, name: str, content: str, project: str | None = None)
     if mtype not in VALID_TYPES:
         raise ValueError(f"type must be one of {sorted(VALID_TYPES)}, got {mtype!r}")
     root = vault_root()
+    if project:
+        project = canonical_project_name(project, root)
     if mtype == "project":
         if not project:
             raise ValueError("project memories require a project name")
@@ -811,7 +844,7 @@ def list_memories(mtype: str | None = None, project: str | None = None) -> list[
     # building a path: a filter that silently matches nothing and a filter that is
     # an attempted traversal must not look the same to the caller.
     if project:
-        validate_project_name(project)
+        project = canonical_project_name(validate_project_name(project), root)
     candidates: list[Path] = []
     if mtype is None:
         candidates += list(root.rglob("*.md"))
@@ -1020,7 +1053,7 @@ def search_memories(query: str, mtype: str | None = None, project: str | None = 
     """
     root = vault_root()
     if project:
-        validate_project_name(project)
+        project = canonical_project_name(validate_project_name(project), root)
     use_embed = os.environ.get("BRAIN_EMBED", "1") != "0"
 
     ordered_paths: list[Path] = []
@@ -1745,6 +1778,8 @@ def collect_preload_candidates(project: str | None = None) -> dict:
     way in, not on the way out: the bundle dict is also returned raw over MCP
     (`brain_session_start`), and the budget must count the bytes that actually ship.
     """
+    if project:
+        project = canonical_project_name(project)
     token = _FRONTMATTER_MEMO.set({})
     try:
         return _collect_preload_candidates(project)
@@ -2101,6 +2136,7 @@ def write_project_overview_stub(project: str, project_cwd: str | Path | None) ->
     if not project:
         return None
     root = vault_root()
+    project = canonical_project_name(project, root)
     overview = project_dir(project, "overview.md", root=root)
     if overview.exists():
         return None
@@ -2207,6 +2243,7 @@ def _reserve_checkpoint_path(target: Path, stamp: str, machine: str) -> Path:
 
 def write_checkpoint(project: str, summary: str) -> Path:
     root = vault_root()
+    project = canonical_project_name(project, root)
     target = project_dir(project, "sessions", root=root)
     target.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime(CHECKPOINT_STAMP_FORMAT)

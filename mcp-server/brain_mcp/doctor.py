@@ -1517,7 +1517,8 @@ def check(
     # so the cause is visible instead of the project checks just going quiet.
     if project is not None:
         try:
-            vault.validate_project_name(project)
+            # The vault's own spelling, so `--project ai-brain` checks `Ai-Brain`.
+            project = vault.canonical_project_name(vault.validate_project_name(project))
         except ValueError as e:
             findings.append(Finding(
                 "warn", "PROJECT_NAME_INVALID",
